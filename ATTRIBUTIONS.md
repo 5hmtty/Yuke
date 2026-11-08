@@ -68,6 +68,9 @@ Yuke（语键）的运行时依赖与部分素材来自第三方项目及公开�
 | serde / serde_json | 1.0.229 / 1.0.151 | MIT OR Apache-2.0 |
 | windows（Win32 绑定） | 0.58.0 | MIT OR Apache-2.0 |
 | windows-core（windows 绑定） | 0.58.0 | MIT OR Apache-2.0 |
+| windows-sys（HUD 窗口 Win32 绑定） | 0.59.0 | MIT OR Apache-2.0 |
+| tiny-skia（HUD 软件光栅化） | 0.11.4 | BSD-3-Clause |
+| fontdue（HUD 字形光栅化） | 0.9.5 | MIT OR Apache-2.0 OR Zlib |
 | egui_extras（egui 扩展控件） | 0.31.1 | MIT OR Apache-2.0 |
 | sonora / sonora-common-audio（WebRTC APM 的 Rust 移植，回声消除） | 0.2.0 | BSD-3-Clause |
 | ureq（检查更新 HTTP 客户端） | 2.8.0 | MIT OR Apache-2.0 |
@@ -79,7 +82,23 @@ Yuke（语键）的运行时依赖与部分素材来自第三方项目及公开�
 Full license texts are available from each upstream project; the complete
 dependency tree (including transitive dependencies) is recorded in `Cargo.lock`.
 
-## 5. 本项目许可 / This project's license
+## 5. 按键浮窗 / Key HUD
+
+- 分层窗口呈现与键帽绘制参考/改编自 **keycast-rs**（MIT，
+  Copyright (c) 2026 yef）：<https://github.com/yefersoncm/keycast-rs>。
+  本项目只取窗口呈现与光栅化思路，不含其全局键盘钩子、托盘、设置页或遥测。
+  许可全文：`assets/licenses/keycast-rs.txt`（分发包内为 `licenses/keycast-rs.txt`）。
+  The layered-window presentation and keycap drawing are adapted from
+  keycast-rs (MIT, Copyright (c) 2026 yef). Only the window/renderer pieces are
+  used; its global keyboard hook, tray, settings UI and telemetry are not.
+  Full license: `assets/licenses/keycast-rs.txt` (shipped as `licenses/keycast-rs.txt`).
+- 浮窗字体 **Inter Medium**（SIL Open Font License 1.1，
+  Copyright (c) 2016 The Inter Project Authors）：`assets/fonts/Inter-Medium.ttf`，
+  完整许可见 `assets/fonts/OFL.txt`（分发包内为 `licenses/Inter-OFL.txt`）。
+  The HUD bundles Inter Medium under the SIL Open Font License 1.1; the full
+  license text is in `assets/fonts/OFL.txt` (shipped as `licenses/Inter-OFL.txt`).
+
+## 6. 本项目许可 / This project's license
 
 Yuke 本体以 MIT 许可开源，见 `Cargo.toml` 的 `license = "MIT"`。
 Yuke itself is open-sourced under the MIT license (see `license = "MIT"` in `Cargo.toml`).

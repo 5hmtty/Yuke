@@ -22,9 +22,9 @@ pub struct EngineParams {
     pub act_db: f64,
     pub act_gate_floor: f64, // Gate lower clamp (default −70)
     pub act_gate_ceiling: f64,
-    pub act_gate_margin: f64,      // Gate = noise-floor estimate + margin (default 6.0)
-    pub act_floor_alpha: f64,      // Noise-floor EMA coefficient per update (default 0.05)
-    pub act_gate_up_alpha: f64,    // Grey-band upward-chase EMA per frame (default 0.001; 0 = disabled,
+    pub act_gate_margin: f64, // Gate = noise-floor estimate + margin (default 6.0)
+    pub act_floor_alpha: f64, // Noise-floor EMA coefficient per update (default 0.05)
+    pub act_gate_up_alpha: f64, // Grey-band upward-chase EMA per frame (default 0.001; 0 = disabled,
     pub act_gate_up_guard_db: f64, // Speech guard band: frames at or above gate + this never raise the gate (default 12 dB;
     pub act_gate_fixed: bool,
 }
@@ -163,14 +163,14 @@ pub(crate) fn ident_fwd_sec_env() -> f64 {
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|&v| (0.0..=0.40).contains(&v))
-        .unwrap_or(0.16)
+        .unwrap_or(0.04)
 }
 
 /// Identity-window fingerprint: part of the template cache invalidation key (changing the window changes the per-character centroid cropping).
-/// 0 for the default 0.16 (old caches stay valid); a stable non-zero value once response speed is adjusted in the UI.
+/// 0 for the default 0.04 (current caches stay valid); a stable non-zero value once response speed is adjusted in the UI.
 pub(crate) fn ident_win_fingerprint() -> u32 {
     let fwd = ident_fwd_sec_env();
-    if (fwd - 0.16).abs() < 1e-9 {
+    if (fwd - 0.04).abs() < 1e-9 {
         0
     } else {
         1 + (fwd * 1000.0).round() as u32
@@ -334,7 +334,10 @@ impl Encoder256 {
             }
             anyhow::bail!("v2 encoder onnx not found (model_dir={model_dir})");
         };
-        eprintln!("[engine] encoder (model directory {model_dir}): {}", p.display());
+        eprintln!(
+            "[engine] encoder (model directory {model_dir}): {}",
+            p.display()
+        );
         Self::load(&p)
     }
 
@@ -432,6 +435,26 @@ pub struct Trigger {
     pub score: f64,
     /// 10 ms frame number of the peak (pf)
     pub t: usize,
+}
+
+/// Which decision path owns a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Syllable-nucleus counting (tap / toggle / macro).
+    Nuclei,
+    /// Frame-level sustained-hold matcher (hold / repeat-press).
+    Hold,
+}
+
+/// A hold edge emitted by the frame-level route. `down` is a key-down edge;
+/// otherwise it is a release. `t` is the 10 ms frame of the row that decided it.
+#[derive(Clone, Debug)]
+pub struct HoldEvent {
+    pub cmd: String,
+    pub down: bool,
+    pub score: f64,
+    pub t: usize,
+    pub reason: &'static str,
 }
 
 /// Accepted candidates (including report-segment time; sec is snapshotted on acceptance so row trimming cannot invalidate it)
@@ -839,7 +862,9 @@ impl Engine {
     ) -> anyhow::Result<Self> {
         let path = std::path::Path::new(model_dir).join("embed_proto_v2.json");
         let raw: HashMap<String, HashMap<String, Vec<f32>>> = if !path.exists() {
-            eprintln!("[engine] no pronunciation templates yet; recognition starts once pronunciations are registered");
+            eprintln!(
+                "[engine] no pronunciation templates yet; recognition starts once pronunciations are registered"
+            );
             HashMap::new()
         } else {
             let content = crate::crypto::read_text_auto(&path).with_context(|| {
@@ -1027,6 +1052,45 @@ impl Engine {
         &self.cmds
     }
 
+    /// Route flags by command name; called once after construction.
+    pub fn set_routes(&mut self, routes: &[(String, Route)]) {
+        let map: HashMap<&str, Route> = routes
+            .iter()
+            .map(|(name, route)| (name.as_str(), *route))
+            .collect();
+        let flags: Vec<Route> = self
+            .cmds
+            .iter()
+            .map(|name| map.get(name.as_str()).copied().unwrap_or(Route::Nuclei))
+            .collect();
+        if let Some(nuc) = self.nuc.as_mut() {
+            nuc.live.set_routes(&flags);
+        }
+    }
+
+    /// Drain hold edges emitted by the last `poll`/`finish`.
+    pub fn take_hold_events(&mut self) -> Vec<HoldEvent> {
+        let Some(nuc) = self.nuc.as_mut() else {
+            return Vec::new();
+        };
+        let raw = nuc.live.hold.take_events();
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        let cmds = self.cmds.clone();
+        raw.into_iter()
+            .filter_map(|e| {
+                cmds.get(e.cmd).map(|cmd| HoldEvent {
+                    cmd: cmd.clone(),
+                    down: e.down,
+                    score: e.score,
+                    t: e.t,
+                    reason: e.reason,
+                })
+            })
+            .collect()
+    }
+
     /// Nuclei rejected by the identity layer (consumed by the home-page summary row).
     pub fn rejected_nuclei(&self) -> u64 {
         self.rejected
@@ -1111,11 +1175,7 @@ impl Engine {
                         let aggressive = !self.auto_adjusted;
                         let tail_len = nuc.live.env.len().min(crate::auto_gate::LOOKBACK_MAX);
                         let tail = &nuc.live.env[nuc.live.env.len() - tail_len..];
-                        let d = crate::auto_gate::tick(
-                            tail,
-                            self.p.act_db,
-                            aggressive,
-                        );
+                        let d = crate::auto_gate::tick(tail, self.p.act_db, aggressive);
                         if debug_log_on() {
                             eprintln!(
                                 "[auto-gate] end={end} gate={:.1} -> {:?} nf={:?} reason={}",
@@ -1206,12 +1266,7 @@ impl Engine {
     }
 
     /// One block of inference plus row storage (rows whose idx exceeds the fed frame count are dropped)
-    fn run_chunk_store(
-        &mut self,
-        chunk: &Array2<f32>,
-        proc_len: i64,
-        chunk_start: usize,
-    ) {
+    fn run_chunk_store(&mut self, chunk: &Array2<f32>, proc_len: i64, chunk_start: usize) {
         let rows = match self.enc.run_chunk(chunk, proc_len) {
             Ok(rows) => rows,
             Err(e) => {
@@ -1279,8 +1334,14 @@ impl Engine {
         nuc.st8.finish();
         let n = nuc.st8.rows.len();
         let w = nuc.p.curve_win_rows;
-        anyhow::ensure!(n >= w && !nuc.samples.is_empty(), "not enough rows8/samples (n={n})");
-        anyhow::ensure!(nuc.cents.len() == cmds.len(), "centroid count does not match the command count");
+        anyhow::ensure!(
+            n >= w && !nuc.samples.is_empty(),
+            "not enough rows8/samples (n={n})"
+        );
+        anyhow::ensure!(
+            nuc.cents.len() == cmds.len(),
+            "centroid count does not match the command count"
+        );
         // Activity fraction per group (an 80 ms group = mean of 8 ten-millisecond activity frames)
         let act_row: Vec<f64> = (0..n)
             .map(|g| {
@@ -1400,7 +1461,9 @@ impl Engine {
             // Speaking-rate adaptation active: same-command plateaus are merged by 1× the median character length and recomputed
             bursts = compute_bursts(gap1);
             peaks_all = count_peaks(&bursts, &mut single_durs);
-            eprintln!("[nuclei] speaking-rate adaptation: median character length {gap1:.2}s -> recomputing with same-command plateau merging");
+            eprintln!(
+                "[nuclei] speaking-rate adaptation: median character length {gap1:.2}s -> recomputing with same-command plateau merging"
+            );
         }
         let diag = nuclei_diag_on();
         let force_dtw = false;
@@ -1412,8 +1475,10 @@ impl Engine {
             let mut judged: Vec<NucJudged> = Vec::new();
             for &pf in &peaks_all[bi] {
                 let tau = pf as f64 * 0.01;
-                let g0 = round_half_even((tau - nuc.p.ident_back_sec - 0.04) / 0.08).max(0) as usize;
-                let g1 = round_half_even((tau + nuc.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
+                let g0 =
+                    round_half_even((tau - nuc.p.ident_back_sec - 0.04) / 0.08).max(0) as usize;
+                let g1 =
+                    round_half_even((tau + nuc.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
                 let mut best = (-1.0f64, 0usize);
                 let mut second = -1.0f64; // L0-b: second-best score (same form as the live path)
                 for (ci, cent) in nuc.cents.iter().enumerate() {
@@ -1569,7 +1634,35 @@ impl Engine {
                 .map(|m| m.max(nuc.p.merge_gap_sec))
                 .unwrap_or(nuc.p.merge_gap_sec);
             let max_hole = (gap / 0.08).floor() as usize;
+            nuc.live.hold.begin_row();
             for ci in 0..nuc.cents.len() {
+                if nuc.live.routes.get(ci).copied() == Some(Route::Hold) {
+                    let hw = nuc.live.hold.win_rows();
+                    if g + 1 >= hw {
+                        let hb = nuc.st8.head_base;
+                        let cosv = pooled_cos(
+                            &nuc.st8.cs,
+                            (g + 1 - hw).saturating_sub(hb),
+                            (g + 1) - hb,
+                            &nuc.cents[ci],
+                        );
+                        let mut s = 0.0f64;
+                        for j in (g + 1 - hw)..(g + 1) {
+                            for f in (8 * j)..(8 * j + 8) {
+                                if act
+                                    .get(f.saturating_sub(self.act_base))
+                                    .copied()
+                                    .unwrap_or(false)
+                                {
+                                    s += 1.0;
+                                }
+                            }
+                        }
+                        let gate = s / (8 * hw) as f64;
+                        nuc.live.hold.step(ci, g, cosv, gate);
+                    }
+                    continue;
+                }
                 let w = nuc.p.curve_win_rows;
                 let (mask, _cosv) = if g + 1 < w {
                     (false, INVALID)
@@ -1627,6 +1720,7 @@ impl Engine {
                 };
                 run_update(&mut nuc.live.runs[ci], g, mask, max_hole, min_rows);
             }
+            nuc.live.hold.row_end(g);
             // Burst opening: any command run reaches the minimum plateau duration (opening lags by one row so short runs never form a burst)
             if nuc.live.burst.is_none() {
                 for r in nuc.live.runs.iter() {
@@ -1681,6 +1775,9 @@ impl Engine {
                 }
             }
         }
+        if final_flush {
+            nuc.live.hold.force_release("finish");
+        }
         let env_end = nuc.live.env_base + nuc.live.env.len();
         let mut new_nuclei: Vec<(usize, f64)> = Vec::new();
         if let Some(bst) = nuc.live.burst.as_mut() {
@@ -1728,7 +1825,11 @@ impl Engine {
                     "[nlive] burst close a10={} n={}{}",
                     bst.a10,
                     bst.n_nuclei,
-                    if burst_expired { " (closed by timeout)" } else { "" }
+                    if burst_expired {
+                        " (closed by timeout)"
+                    } else {
+                        ""
+                    }
                 );
             }
             nuc.live.consumed_watermark = nuc.live.consumed_watermark.max(bst.counted_upto);
@@ -1761,7 +1862,8 @@ impl Engine {
             let mut ready_until = 0usize;
             for (k, (pf, _h, _s)) in nuc.live.pending_ident.iter().enumerate() {
                 let tau = *pf as f64 * 0.01;
-                let g1 = round_half_even((tau + nuc.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
+                let g1 =
+                    round_half_even((tau + nuc.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
                 if !final_flush && g1 > rows_flushed {
                     break; // Preserve order: while the head is incomplete, everything waits
                 }
@@ -1780,7 +1882,8 @@ impl Engine {
             let diag_ident = diag_ident_on();
             for (pf, _h, bseq) in nuc.live.pending_ident[..ready_until].iter() {
                 let tau = *pf as f64 * 0.01;
-                let g0 = round_half_even((tau - nuc.p.ident_back_sec - 0.04) / 0.08).max(0) as usize;
+                let g0 =
+                    round_half_even((tau - nuc.p.ident_back_sec - 0.04) / 0.08).max(0) as usize;
                 let mut g1 =
                     round_half_even((tau + nuc.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
                 if final_flush {
@@ -2491,6 +2594,205 @@ fn run_update(r: &mut RunState, g: usize, mask: bool, max_hole: usize, min_rows:
     }
 }
 
+/// Frame-level sustained-hold matcher (parrot-style: no segmentation, no peaks).
+#[derive(Clone, Debug)]
+struct HoldParams {
+    /// Rolling window length in 80 ms rows.
+    win_rows: usize,
+    /// Consecutive above-threshold rows required to open a hold.
+    confirm_rows: usize,
+    trigger_conf: f64,
+    release_conf: f64,
+    /// Rows without a match before the key is released.
+    release_rows: usize,
+    max_hold_rows: usize,
+    gate_frac: f64,
+}
+
+fn hold_env(name: &str, default: f64, lo: f64, hi: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| (lo..=hi).contains(v))
+        .unwrap_or(default)
+}
+
+fn hold_debug_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VIQ_HOLD_DEBUG").map(|v| v == "1").unwrap_or(false))
+}
+
+impl Default for HoldParams {
+    fn default() -> Self {
+        let win_rows = hold_env("VIQ_HOLD_WIN_ROWS", 3.0, 2.0, 6.0).round() as usize;
+        let confirm_rows = hold_env("VIQ_HOLD_CONFIRM", 2.0, 1.0, 5.0).round() as usize;
+        let release_ms = hold_env("VIQ_HOLD_RELEASE_MS", 400.0, 80.0, 2000.0);
+        let max_s = hold_env("VIQ_HOLD_MAX_S", 15.0, 1.0, 60.0);
+        Self {
+            win_rows,
+            confirm_rows,
+            trigger_conf: hold_env("VIQ_HOLD_TRIGGER", 0.65, 0.3, 0.95),
+            release_conf: hold_env("VIQ_HOLD_RELEASE", 0.45, 0.1, 0.9),
+            release_rows: ((release_ms / 80.0).round() as usize).max(1),
+            max_hold_rows: ((max_s / 0.08).round() as usize).max(1),
+            gate_frac: 0.5,
+        }
+    }
+}
+
+struct HoldTrack {
+    streak: usize,
+}
+
+struct ActiveHold {
+    cmd: usize,
+    since_row: usize,
+    last_match_row: usize,
+}
+
+struct HoldEdge {
+    cmd: usize,
+    down: bool,
+    score: f64,
+    t: usize,
+    reason: &'static str,
+}
+
+struct HoldState {
+    p: HoldParams,
+    tracks: Vec<HoldTrack>,
+    active: Option<ActiveHold>,
+    pending_open: Option<(usize, f64)>,
+    events: Vec<HoldEdge>,
+}
+
+impl HoldState {
+    fn new(n_cmds: usize) -> Self {
+        Self {
+            p: HoldParams::default(),
+            tracks: (0..n_cmds).map(|_| HoldTrack { streak: 0 }).collect(),
+            active: None,
+            pending_open: None,
+            events: Vec::new(),
+        }
+    }
+
+    fn win_rows(&self) -> usize {
+        self.p.win_rows
+    }
+
+    fn reset(&mut self) {
+        for t in &mut self.tracks {
+            t.streak = 0;
+        }
+        self.active = None;
+        self.pending_open = None;
+        self.events.clear();
+    }
+
+    fn begin_row(&mut self) {
+        self.pending_open = None;
+    }
+
+    fn step(&mut self, ci: usize, g: usize, cos: f64, gate: f64) {
+        let valid = cos > INVALID + 1.0;
+        if hold_debug_on() {
+            eprintln!(
+                "[hold-row] g={g} cmd={ci} cos={cos:.3} gate={gate:.2} active={:?}",
+                self.active.as_ref().map(|a| a.cmd)
+            );
+        }
+        if let Some(a) = self.active.as_mut() {
+            if a.cmd != ci {
+                return;
+            }
+            let keep = valid && gate >= self.p.gate_frac && cos >= self.p.release_conf;
+            if keep {
+                a.last_match_row = g;
+            }
+            let silent = g.saturating_sub(a.last_match_row) >= self.p.release_rows;
+            let timeout = g.saturating_sub(a.since_row) >= self.p.max_hold_rows;
+            if silent || timeout {
+                let cmd = a.cmd;
+                let reason = if timeout { "max_hold" } else { "silence" };
+                self.active = None;
+                self.events.push(HoldEdge {
+                    cmd,
+                    down: false,
+                    score: cos,
+                    t: g * 8,
+                    reason,
+                });
+                self.tracks[cmd].streak = 0;
+            }
+            return;
+        }
+        let Some(track) = self.tracks.get_mut(ci) else {
+            return;
+        };
+        if !valid || gate < self.p.gate_frac || cos < self.p.trigger_conf {
+            track.streak = 0;
+            return;
+        }
+        track.streak += 1;
+        if track.streak >= self.p.confirm_rows
+            && self.pending_open.map_or(true, |(_, best)| cos > best)
+        {
+            self.pending_open = Some((ci, cos));
+        }
+    }
+
+    fn row_end(&mut self, g: usize) {
+        if self.active.is_some() {
+            return;
+        }
+        let Some((cmd, score)) = self.pending_open.take() else {
+            return;
+        };
+        self.active = Some(ActiveHold {
+            cmd,
+            since_row: g,
+            last_match_row: g,
+        });
+        for t in &mut self.tracks {
+            t.streak = 0;
+        }
+        self.events.push(HoldEdge {
+            cmd,
+            down: true,
+            score,
+            t: g * 8,
+            reason: "trigger",
+        });
+        if hold_debug_on() {
+            eprintln!("[hold] open cmd={cmd} g={g} score={score:.3}");
+        }
+    }
+
+    fn force_release(&mut self, reason: &'static str) {
+        if let Some(a) = self.active.take() {
+            self.events.push(HoldEdge {
+                cmd: a.cmd,
+                down: false,
+                score: 0.0,
+                t: a.last_match_row * 8,
+                reason,
+            });
+            if hold_debug_on() {
+                eprintln!("[hold] release cmd={} ({reason})", a.cmd);
+            }
+        }
+        for t in &mut self.tracks {
+            t.streak = 0;
+        }
+        self.pending_open = None;
+    }
+
+    fn take_events(&mut self) -> Vec<HoldEdge> {
+        std::mem::take(&mut self.events)
+    }
+}
+
 /// Live causal path state (advances only when streaming=true; the offline full path never touches it)
 struct NucleiLiveState {
     sos: SosForward,
@@ -2500,10 +2802,10 @@ struct NucleiLiveState {
     env_base: usize,
     last_act_frame: usize,
     noise_floor: Option<f64>,
-    st8_seen: usize,              // Rows already pushed through plateau handling (= the st8.rows consumption cursor)
-    floor_q: Vec<Option<f64>>,    // [cmd] incremental floor state
+    st8_seen: usize, // Rows already pushed through plateau handling (= the st8.rows consumption cursor)
+    floor_q: Vec<Option<f64>>, // [cmd] incremental floor state
     floor_last: Vec<Option<f64>>, // [cmd] last valid floor (the silence-decay target)
-    runs: Vec<RunState>,          // [cmd] plateau runs
+    runs: Vec<RunState>, // [cmd] plateau runs
     burst: Option<LiveBurst>,
     sess_q: RollingQuantile, // Session-level nucleus-count quantile (persists across bursts; moved into the counter on open, back on close)
     consumed_watermark: usize, // Highest frame consumed by a closed burst (the lower bound for a new burst's back-expansion --
@@ -2516,6 +2818,8 @@ struct NucleiLiveState {
     stage: Option<(u64, Vec<NucJudged>)>,
     refr_until_pf: usize,
     diag: Vec<(usize, usize, usize, f64)>, // (peak frame, emit frame, cmd_idx, cos)
+    routes: Vec<Route>,
+    hold: HoldState,
 }
 
 struct LiveBurst {
@@ -2548,7 +2852,14 @@ impl NucleiLiveState {
             stage: None,
             refr_until_pf: 0,
             diag: Vec::new(),
+            routes: vec![Route::Nuclei; n_cmds],
+            hold: HoldState::new(n_cmds),
         }
+    }
+
+    fn set_routes(&mut self, routes: &[Route]) {
+        self.routes = routes.to_vec();
+        self.hold.reset();
     }
 }
 
@@ -3176,7 +3487,10 @@ pub(crate) fn build_nuclei_template_for_cmd(
             rec_cnt.push(keep8_n as f64);
         }
     }
-    anyhow::ensure!(!all_rows.is_empty(), "the template recordings of command {cmd} have no active rows");
+    anyhow::ensure!(
+        !all_rows.is_empty(),
+        "the template recordings of command {cmd} have no active rows"
+    );
     let d = all_rows[0].len();
     let mut mean = vec![0.0f32; d];
     for r in &all_rows {
@@ -3219,7 +3533,7 @@ struct NucleiState {
     p: NucleiParams,
     cents: Vec<Vec<f32>>, // Aligned with self.cmds
     st8: St8Accum,
-    samples: Vec<f32>,   // All samples (filtfilt is non-causal; used by the offline/test finish path)
+    samples: Vec<f32>, // All samples (filtfilt is non-causal; used by the offline/test finish path)
     char_dur_prior: f64, // Template syllable-length prior
     single_durs: Vec<f64>, // Online single-character plateau durations (rolling-median evidence)
     live: NucleiLiveState, // Live causal-path state
@@ -3332,7 +3646,9 @@ pub fn gen_embed_proto(model_dir: &str, encoder: Option<&str>, gate: f64) -> any
                 &exps,
             );
         }
-        Err(e) => eprintln!("[engine][WARN] syllable-nucleus template cache skipped (on-the-fly build failed): {e:#}"),
+        Err(e) => eprintln!(
+            "[engine][WARN] syllable-nucleus template cache skipped (on-the-fly build failed): {e:#}"
+        ),
     }
     Ok(())
 }
@@ -3358,7 +3674,12 @@ pub fn gen_embed_proto_single(
         cand.sort();
     }
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&cr_dir)
-        .with_context(|| format!("failed to read {} (record some takes first)", cr_dir.display()))?
+        .with_context(|| {
+            format!(
+                "failed to read {} (record some takes first)",
+                cr_dir.display()
+            )
+        })?
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
@@ -3462,7 +3783,10 @@ fn splice_proto_entry_text(
     let parsed: serde_json::Value = serde_json::from_str(text).map_err(|e| {
         anyhow::anyhow!("failed to parse the existing embed_proto_v2.json (run a full generation to repair it): {e}")
     })?;
-    anyhow::ensure!(parsed.is_object(), "the top level of embed_proto_v2.json is not an object");
+    anyhow::ensure!(
+        parsed.is_object(),
+        "the top level of embed_proto_v2.json is not an object"
+    );
     // Find the span of the target key's entry (a text-level scan, avoiding a full re-serialization)
     if let Some((key_start, val_start, val_end)) = find_top_level_entry(text, command) {
         // Indentation of the line holding the target entry (the value starts on the same line as the key)
@@ -3664,10 +3988,19 @@ mod tests {
         };
         let a = act_flags_10ms_rel(&synth(1.0));
         let b = act_flags_10ms_rel(&synth(0.1)); // Overall −20 dB
-        assert_eq!(a, b, "the relative gate must be invariant to overall gain (per-frame flags identical)");
+        assert_eq!(
+            a, b,
+            "the relative gate must be invariant to overall gain (per-frame flags identical)"
+        );
         let (a_s, b_s) = active_range_secs(&a);
-        assert!((0.20..0.40).contains(&a_s), "the window start must land in the speech region: a_s={a_s}");
-        assert!((0.50..0.70).contains(&b_s), "the window end must land in the speech region: b_s={b_s}");
+        assert!(
+            (0.20..0.40).contains(&a_s),
+            "the window start must land in the speech region: a_s={a_s}"
+        );
+        assert!(
+            (0.50..0.70).contains(&b_s),
+            "the window end must land in the speech region: b_s={b_s}"
+        );
         // Contrast: the old hard-coded −40 dB gate necessarily fails at an overall −30 dB level -- speech peaks drop to about −47 dB and are all cut.
         // (−20 dB speech is still −37 dB and barely clears −40, which is why −30 dB is used to reproduce the collapse explicitly.)
         let (a_s_abs, b_s_abs) = active_range_secs(&act_flags_10ms(&synth(0.03), -40.0));
@@ -3683,7 +4016,11 @@ mod tests {
         let s: Vec<f32> = (0..16000).map(|i| 0.001 * (i as f32 * 0.7).sin()).collect();
         let act = act_flags_10ms_rel(&s);
         let n = act.iter().filter(|&&x| x).count();
-        assert!(n < act.len() / 5, "pure noise must not produce a large active region: {n}/{}", act.len());
+        assert!(
+            n < act.len() / 5,
+            "pure noise must not produce a large active region: {n}/{}",
+            act.len()
+        );
     }
 
     /// Convenience constructor: (peak frame, cmd, score); start/end are synthesised as peak ±0.04; emb = a zero vector
@@ -3848,7 +4185,11 @@ mod tests {
         stage_append(&c, &mut stage, 1, nuc(100, 0, 0.7), &mut acc, 57, &mut refr);
         assert_eq!(acc.len(), 1);
         stage_append(&c, &mut stage, 2, nuc(150, 0, 0.8), &mut acc, 57, &mut refr);
-        assert_eq!(acc.len(), 1, "the cross-burst echo must be swallowed: {acc:?}");
+        assert_eq!(
+            acc.len(),
+            1,
+            "the cross-burst echo must be swallowed: {acc:?}"
+        );
         stage_append(&c, &mut stage, 3, nuc(400, 0, 0.7), &mut acc, 57, &mut refr);
         assert_eq!(acc.len(), 2);
         assert_eq!(acc[1].1, 400);
@@ -3870,7 +4211,11 @@ mod tests {
         ] {
             stage_append(&c, &mut stage, 1, n, &mut acc, 57, &mut refr);
         }
-        assert_eq!(acc.len(), 2, "both word instances of the exp=2 command must emit: {acc:?}");
+        assert_eq!(
+            acc.len(),
+            2,
+            "both word instances of the exp=2 command must emit: {acc:?}"
+        );
         assert_eq!((acc[0].1, acc[1].1), (100, 270));
     }
 
@@ -3890,14 +4235,20 @@ mod tests {
         // One extra nucleus (fragmented, k=4 vs n=3): absorbable within ±1 -> still at or above some high value
         let a4 = vec![dirv(0), dirv(0), dirv(1), dirv(2)];
         let s = dtw_align_score(&a4, &b, 1).unwrap();
-        assert!(s > 0.8, "the mean must stay high after absorbing the fragmented nucleus (got {s})");
+        assert!(
+            s > 0.8,
+            "the mean must stay high after absorbing the fragmented nucleus (got {s})"
+        );
         // Length gap beyond the band (k=1, n=3) -> no feasible path
         let a1 = vec![dirv(0)];
         assert_eq!(dtw_align_score(&a1, &b, 1), None);
         // Orthogonal sequences -> mean 0
         let orth = vec![dirv(3), dirv(3), dirv(3)];
         let s0 = dtw_align_score(&a, &orth, 1).unwrap();
-        assert!(s0.abs() < 1e-6, "the mean cosine of orthogonal sequences must be 0 (got {s0})");
+        assert!(
+            s0.abs() < 1e-6,
+            "the mean cosine of orthogonal sequences must be 0 (got {s0})"
+        );
     }
 
     #[test]
@@ -3913,7 +4264,10 @@ mod tests {
         assert_eq!(mode, "fast");
         assert_eq!(s, 1.0);
         assert_eq!(f, Some(1.0));
-        assert!(d.is_some(), "control criterion: the DTW score is always computed");
+        assert!(
+            d.is_some(),
+            "control criterion: the DTW score is always computed"
+        );
         // Second position swapped to a mixed direction (cos 0.8 < the 0.85 threshold) -> the fast path fails and DTW takes over
         let mut weak = vec![0.6f32, 0.8, 0.0, 0.0]; // Cosine against dirv(1) = 0.8
         let n = (weak.iter().map(|x| *x as f64 * *x as f64).sum::<f64>()).sqrt();
@@ -3922,9 +4276,15 @@ mod tests {
         }
         let emb2 = vec![dirv(0), weak];
         let (s2, mode2, f2, _) = seq_score_instance(&emb2, &seq, 0.85, false).unwrap();
-        assert_eq!(f2, None, "per-position threshold: any position below min_conf disables the fast path");
+        assert_eq!(
+            f2, None,
+            "per-position threshold: any position below min_conf disables the fast path"
+        );
         assert_eq!(mode2, "dtw");
-        assert!(s2 >= 0.85, "the DTW fallback score must pass the threshold (got {s2})");
+        assert!(
+            s2 >= 0.85,
+            "the DTW fallback score must pass the threshold (got {s2})"
+        );
     }
 
     #[test]
@@ -3962,7 +4322,11 @@ mod tests {
             emb_nuc(90, 0, 0.6, &[1]),
         ];
         let out = emit_word_instance(&run, Some(&seq), 2, 0.45, false, false, "cmdX");
-        assert_eq!(out.len(), 1, "a fragmented nucleus aligned by DTW must emit on one vote");
+        assert_eq!(
+            out.len(),
+            1,
+            "a fragmented nucleus aligned by DTW must emit on one vote"
+        );
         assert_eq!(out[0], (out[0].0, 30, 0, 0.26, 0.94));
     }
 
@@ -4017,10 +4381,16 @@ mod tests {
             let end = (pos + 160).min(samples.len());
             eng.push_samples(&samples[pos..end]);
             pos = end;
-            assert!(eng.poll().is_empty(), "an empty command set must not trigger");
+            assert!(
+                eng.poll().is_empty(),
+                "an empty command set must not trigger"
+            );
         }
         eng.finish();
-        assert!(eng.take_ready().is_empty(), "finishing with an empty command set must not emit triggers");
+        assert!(
+            eng.take_ready().is_empty(),
+            "finishing with an empty command set must not emit triggers"
+        );
     }
 
     #[test]
@@ -4030,23 +4400,42 @@ mod tests {
         for i in 0..25000usize {
             push_diag_capped(&mut diag, (i, i, 0, i as f64));
         }
-        assert!(diag.len() <= 22000, "diag must stay bounded, got {}", diag.len());
+        assert!(
+            diag.len() <= 22000,
+            "diag must stay bounded, got {}",
+            diag.len()
+        );
         assert_eq!(
             diag.first().unwrap().0,
             25000 - diag.len(),
             "the head must be dropped (the first entry equals the dropped count)"
         );
-        assert_eq!(diag.last().unwrap().0, 24999, "the most recent entries in the tail are kept");
+        assert_eq!(
+            diag.last().unwrap().0,
+            24999,
+            "the most recent entries in the tail are kept"
+        );
 
         // 2) act_frames head trimming and rebasing (pure functions)
         let mut act = vec![false; 5000];
         let mut base = 0usize;
         trim_act_head(&mut act, &mut base, 3000);
-        assert_eq!(act.len(), 3000, "act_frames must be trimmed to the 30 s retention window");
-        assert_eq!(base, 2000, "the trimmed head count must be reflected in act_base");
+        assert_eq!(
+            act.len(),
+            3000,
+            "act_frames must be trimmed to the 30 s retention window"
+        );
+        assert_eq!(
+            base, 2000,
+            "the trimmed head count must be reflected in act_base"
+        );
         assert_eq!(base + act.len(), 5000, "base+len identity");
         trim_act_head(&mut act, &mut base, 3000);
-        assert_eq!((act.len(), base), (3000, 2000), "no trimming below the limit (idempotent)");
+        assert_eq!(
+            (act.len(), base),
+            (3000, 2000),
+            "no trimming below the limit (idempotent)"
+        );
     }
 
     fn e2_gate_params_adaptive() -> EngineParams {
@@ -4094,11 +4483,18 @@ mod tests {
         assert_eq!(act_gate_step(&mut nf, -120.0, &p), p.act_gate_floor);
         let mut nf = Some(-20.0);
         assert_eq!(act_gate_step(&mut nf, -15.0, &p), p.act_gate_ceiling);
-        assert_eq!(nf, Some(-20.0), "speech-level frames must not update the floor");
+        assert_eq!(
+            nf,
+            Some(-20.0),
+            "speech-level frames must not update the floor"
+        );
         // Grey-band frames at the ceiling (db=−19, between gate−30 and gate+12=−18) do creep upward (for comparison)
         let mut nf2 = Some(-20.0);
         let _ = act_gate_step(&mut nf2, -19.0, &p);
-        assert!(nf2.unwrap() > -20.0, "grey-band frames still creep the floor up while clamped by the ceiling");
+        assert!(
+            nf2.unwrap() > -20.0,
+            "grey-band frames still creep the floor up while clamped by the ceiling"
+        );
     }
 
     /// Explicit setting override: takes effect, clamps out-of-range values and leaves None fields alone (the "no restart needed after changing settings" contract).
@@ -4113,6 +4509,7 @@ mod tests {
             min_conf: Some(0.8),
             act_db: Some(-58.0),
             auto_gate: Some(true),
+            ..Default::default()
         }
         .apply_to(&mut p);
         assert_eq!(p.refr_s, 0.15);
@@ -4124,6 +4521,7 @@ mod tests {
             min_conf: Some(5.0),
             act_db: Some(-200.0),
             auto_gate: None,
+            ..Default::default()
         }
         .apply_to(&mut p);
         assert_eq!(p.refr_s, 2.0, "refractory cap is 2 s");
@@ -4159,7 +4557,10 @@ mod tests {
         );
         // The last frame's gate uses the previous floor: gate = nf_1999 + 6 >= −50 -> that frame at −50 is no longer active
         let g = act_gate_step(&mut nf, -50.0, &p);
-        assert!(g >= -50.0, "after convergence an ambient frame must be judged silent (gate {g} >= -50)");
+        assert!(
+            g >= -50.0,
+            "after convergence an ambient frame must be judged silent (gate {g} >= -50)"
+        );
     }
 
     #[test]
@@ -4192,7 +4593,10 @@ mod tests {
             }
         }
         let fixed = act_flags_10ms(&samples, -40.0);
-        assert!(EngineParams::default().act_gate_fixed, "the default must be a fixed gate");
+        assert!(
+            EngineParams::default().act_gate_fixed,
+            "the default must be a fixed gate"
+        );
         let n = |v: &[bool]| v.iter().filter(|&&x| x).count();
         assert_eq!(n(&fixed), 40, "fixed -40: only the strong syllable is seen");
         assert_eq!(
@@ -4272,13 +4676,25 @@ mod tests {
             let (fa, fr, _) = run(true, att);
             let (aa, ar, ag) = run(false, att);
             if att == 0.0 {
-                assert_eq!(fa, tone_frames, "fixed gate 0 dB: the syllable segment is active as usual");
+                assert_eq!(
+                    fa, tone_frames,
+                    "fixed gate 0 dB: the syllable segment is active as usual"
+                );
             } else {
-                assert_eq!(fa, 0, "fixed gate @{att} dB: all frames blocked (reproduces the zero-recognition root cause)");
+                assert_eq!(
+                    fa, 0,
+                    "fixed gate @{att} dB: all frames blocked (reproduces the zero-recognition root cause)"
+                );
                 assert_eq!(fr, 0);
             }
-            assert_eq!(aa, tone_frames, "adaptive gate @{att} dB: the syllable segment is fully detected");
-            assert_eq!(ar, 3, "adaptive gate @{att} dB: 3 contiguous active segments");
+            assert_eq!(
+                aa, tone_frames,
+                "adaptive gate @{att} dB: the syllable segment is fully detected"
+            );
+            assert_eq!(
+                ar, 3,
+                "adaptive gate @{att} dB: 3 contiguous active segments"
+            );
             let expect_gate = ((noise_db0 + att) + pd.act_gate_margin)
                 .clamp(pd.act_gate_floor, pd.act_gate_ceiling);
             assert!(
@@ -4320,7 +4736,10 @@ mod tests {
         );
         for valley in [2.0f64, 6.0] {
             let (n, peaks) = count_nuclei(&env, 0, env.len(), 99.0, 25.0, valley, 12, 5);
-            assert_eq!(n, 4, "valley depth {valley} should yield 4 nuclei, peaks={peaks:?}");
+            assert_eq!(
+                n, 4,
+                "valley depth {valley} should yield 4 nuclei, peaks={peaks:?}"
+            );
             // Peak positions should land within ±30 ms of each bump centre
             for (p, c) in peaks.iter().zip([0.20, 0.50, 0.80, 1.10]) {
                 assert!((*p as f64 * 0.01 - c).abs() < 0.03);
@@ -4349,7 +4768,11 @@ mod tests {
             let _ = x;
             n += 1;
         }
-        assert_eq!(counted_upto, env_end - 2, "consumption should advance to the start of the last window");
+        assert_eq!(
+            counted_upto,
+            env_end - 2,
+            "consumption should advance to the start of the last window"
+        );
         assert_eq!(n, env_end - 2, "each frame is consumed exactly once");
         // Short-window semantics: i=0 uses a window of 3 (0..=2), i=1 uses 4, and i >= 2 uses 5
         assert_eq!(
@@ -4377,7 +4800,10 @@ mod tests {
         env[50] = -0.3;
         env[51] = -0.4;
         let (n, peaks) = count_nuclei(&env, 0, env.len(), 99.0, 25.0, 2.0, 1, 1);
-        assert_eq!(n, 1, "a shallow-saddle double peak should merge into 1 nucleus (keep the higher one @40), peaks={peaks:?}");
+        assert_eq!(
+            n, 1,
+            "a shallow-saddle double peak should merge into 1 nucleus (keep the higher one @40), peaks={peaks:?}"
+        );
         // Deep-valley contrast: saddle −10 dB (depth 9.7 dB >= 6) -> separate
         let mut env2 = env.clone();
         env2[45] = -10.0;
@@ -4407,7 +4833,10 @@ mod tests {
             1.2,
         );
         let (n, peaks) = count_nuclei(&env, 0, env.len(), 99.0, 25.0, 2.0, 12, 1);
-        assert_eq!(n, 2, "closely spaced peaks should merge (keep the higher) plus the far peak, peaks={peaks:?}");
+        assert_eq!(
+            n, 2,
+            "closely spaced peaks should merge (keep the higher) plus the far peak, peaks={peaks:?}"
+        );
         assert!(
             (peaks[0] as f64 * 0.01 - 0.30).abs() < 0.011,
             "the retained one should be the higher peak @0.30 s"
@@ -4428,7 +4857,11 @@ mod tests {
         }
         mask[20] = true;
         let regs = regions_from_mask(&mask, 0.08, 0.30, 0.12);
-        assert_eq!(regs, vec![(0, 8)], "a 0.16 s hole (< 0.30 s) should merge, short segment dropped");
+        assert_eq!(
+            regs,
+            vec![(0, 8)],
+            "a 0.16 s hole (< 0.30 s) should merge, short segment dropped"
+        );
     }
 
     /// burst_bounds: a 0.4 s activity hole splits bursts; a hole midpoint snaps to the nearest active frame
@@ -4446,7 +4879,11 @@ mod tests {
         let (a2, b2) = burst_bounds(&act, 80, 30);
         assert_eq!((a2, b2), (70, 90));
         let (a3, b3) = burst_bounds(&act, 50, 30);
-        assert_eq!((a3, b3), (70, 90), "the midpoint of a hole should snap to the burst containing the nearest active frame");
+        assert_eq!(
+            (a3, b3),
+            (70, 90),
+            "the midpoint of a hole should snap to the burst containing the nearest active frame"
+        );
     }
 
     /// floor_track_nuclei: the first valid value starts at −Δ; during silence it decays towards q_last − sil_drop
@@ -4514,10 +4951,16 @@ mod tests {
         // Block k=2: g2 is overwritten by the later block; g1 flushes
         st.feed_chunk(2, vec![vec![22.0; 256]], 45);
         assert_eq!(st.rows.len(), 2);
-        assert_eq!(st.rows[1][0], 11.0, "g1 should be overwritten by the later block k=1");
+        assert_eq!(
+            st.rows[1][0], 11.0,
+            "g1 should be overwritten by the later block k=1"
+        );
         st.finish();
         assert_eq!(st.rows.len(), 4, "g0..g3 all produced");
-        assert_eq!(st.rows[2][0], 22.0, "g2 should hold rows from the last covering block k=2");
+        assert_eq!(
+            st.rows[2][0], 22.0,
+            "g2 should hold rows from the last covering block k=2"
+        );
         assert_eq!(st.rows[3][0], 13.0);
         // Prefix-sum consistency
         let sum: f64 = st.rows.iter().map(|r| r[0] as f64).sum();
@@ -4676,11 +5119,20 @@ mod tests {
             rms / (std::f64::consts::FRAC_1_SQRT_2)
         };
         let g600 = gain_at(600.0);
-        assert!((g600 - 1.0).abs() < 0.05, "600 Hz passband gain should be ~1; got {g600}");
+        assert!(
+            (g600 - 1.0).abs() < 0.05,
+            "600 Hz passband gain should be ~1; got {g600}"
+        );
         let g80 = gain_at(80.0);
-        assert!(g80 < 0.03, "80 Hz should be attenuated by >= 30 dB; got {g80}");
+        assert!(
+            g80 < 0.03,
+            "80 Hz should be attenuated by >= 30 dB; got {g80}"
+        );
         let g3000 = gain_at(3000.0);
-        assert!(g3000 < 0.03, "3 kHz should be attenuated by >= 30 dB; got {g3000}");
+        assert!(
+            g3000 < 0.03,
+            "3 kHz should be attenuated by >= 30 dB; got {g3000}"
+        );
     }
 
     // -- Live causal counting (LiveCounter fed frame by frame vs full count_nuclei) --
@@ -4765,7 +5217,11 @@ mod tests {
             let (n_full, pk_full) = count_nuclei(&env, 0, env.len(), 99.0, 25.0, valley, 12, 5);
             let mut ctr = LiveCounter::new(valley, 2.0, 12, 99.0, 25.0, false);
             feed_env_causal(&mut ctr, &env);
-            assert_eq!(ctr.emitted.len(), n_full, "deep valley 4 packets, valley={valley}");
+            assert_eq!(
+                ctr.emitted.len(),
+                n_full,
+                "deep valley 4 packets, valley={valley}"
+            );
             for (p, q) in ctr.emitted.iter().zip(pk_full.iter()) {
                 assert!(
                     (p.0 as i64 - *q as i64).abs() <= 3,
@@ -4790,7 +5246,11 @@ mod tests {
             let (n3, pk3) = count_nuclei(&env3, 0, env3.len(), 99.0, 25.0, valley, 12, 1);
             let mut ctr3 = LiveCounter::new(valley, 2.0, 12, 99.0, 25.0, false);
             feed_env_causal(&mut ctr3, &env3);
-            assert_eq!(ctr3.emitted.len(), n3, "closely spaced peaks, valley={valley}");
+            assert_eq!(
+                ctr3.emitted.len(),
+                n3,
+                "closely spaced peaks, valley={valley}"
+            );
             if n3 == 2 {
                 assert!(
                     (ctr3.emitted[0].0 as i64 - pk3[0] as i64).abs() <= 3,
@@ -4831,7 +5291,10 @@ mod tests {
             (219.0, -40.0),
         ]);
         let (n_full, _pk) = count_nuclei(&env, 0, env.len(), 99.0, 25.0, 6.0, 12, 5);
-        assert_eq!(n_full, 1, "batch version: valley depth 2.7 < 6 should merge into 1 nucleus");
+        assert_eq!(
+            n_full, 1,
+            "batch version: valley depth 2.7 < 6 should merge into 1 nucleus"
+        );
         let mut ctr = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
         feed_env_causal(&mut ctr, &env);
         assert_eq!(
@@ -4858,7 +5321,11 @@ mod tests {
         let mut ctr2 = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
         feed_env_causal(&mut ctr2, &env2);
         assert_eq!(n2, 2, "batch version: a deep valley should give 2 nuclei");
-        assert_eq!(ctr2.emitted.len(), 2, "streaming machine: deep-valley control should give 2 nuclei");
+        assert_eq!(
+            ctr2.emitted.len(),
+            2,
+            "streaming machine: deep-valley control should give 2 nuclei"
+        );
         for (p, q) in ctr2.emitted.iter().zip(pk2.iter()) {
             assert!(
                 (p.0 as i64 - *q as i64).abs() <= 4,
@@ -4966,7 +5433,12 @@ mod tests {
         let mut ctr = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
         ctr.hold = Some((25, 8.0, 16.0));
         feed_env_causal(&mut ctr, &env);
-        assert_eq!(ctr.emitted.len(), 3, "shuo-shuo-shuo should count 3 nuclei, {:?}", ctr.emitted);
+        assert_eq!(
+            ctr.emitted.len(),
+            3,
+            "shuo-shuo-shuo should count 3 nuclei, {:?}",
+            ctr.emitted
+        );
         for (got, want) in ctr.emitted.iter().zip([30usize, 70, 110]) {
             assert!(
                 (got.0 as i64 - want as i64).abs() <= 4,
@@ -5056,14 +5528,21 @@ mod tests {
                 max_diff = max_diff.max(d);
             }
         }
-        assert!(max_diff <= 0.5, "the percentile difference over a long burst should be <= 0.5 dB; got {max_diff:.4}");
+        assert!(
+            max_diff <= 0.5,
+            "the percentile difference over a long burst should be <= 0.5 dB; got {max_diff:.4}"
+        );
         // Eviction correctness: feed 4000 ascending frames only, and the window should hold just the most recent 3000 (min = 1001)
         let mut h2 = RollingQuantile::new(LIVE_Q_WINDOW_FRAMES);
         for i in 0..4000i64 {
             h2.push(i as f64);
         }
         assert_eq!(h2.total(), 4000);
-        assert_eq!(h2.percentile(0.0), 1000.0, "the oldest 1000 frames should be evicted");
+        assert_eq!(
+            h2.percentile(0.0),
+            1000.0,
+            "the oldest 1000 frames should be evicted"
+        );
         assert_eq!(h2.percentile(100.0), 3999.0);
     }
 
@@ -5095,7 +5574,11 @@ mod tests {
         run_update(&mut r, 33, false, 3, 2);
         assert_eq!(r.prev, Some((10, 18)));
         run_update(&mut r, 40, true, 3, 2);
-        assert_eq!(r.open, Some((40, 40)), "a gap > max_hole should open a new run");
+        assert_eq!(
+            r.open,
+            Some((40, 40)),
+            "a gap > max_hole should open a new run"
+        );
         // A short run (1 row) closes -> dropped (prev keeps the old segment)
         run_update(&mut r, 41, false, 3, 2);
         run_update(&mut r, 42, false, 3, 2);
@@ -5103,7 +5586,6 @@ mod tests {
         run_update(&mut r, 44, false, 3, 2);
         assert_eq!(r.prev, Some((10, 18)), "a 1-row run should be dropped");
     }
-
 }
 
 #[cfg(test)]
@@ -5198,5 +5680,73 @@ mod encoder_resolve_tests {
             "union, deduped and sorted; non-commands keys not collected: {got:?}"
         );
         std::fs::remove_dir_all(d).ok();
+    }
+
+    fn hold_for_test(n: usize) -> HoldState {
+        let mut h = HoldState::new(n);
+        h.p.win_rows = 3;
+        h.p.confirm_rows = 2;
+        h.p.trigger_conf = 0.6;
+        h.p.release_conf = 0.4;
+        h.p.release_rows = 3;
+        h.p.max_hold_rows = 100;
+        h.p.gate_frac = 0.5;
+        h
+    }
+
+    #[test]
+    fn hold_opens_after_confirmation_and_releases_on_silence() {
+        let mut h = hold_for_test(1);
+        h.begin_row();
+        h.step(0, 0, 0.7, 1.0);
+        h.row_end(0);
+        assert!(h.take_events().is_empty(), "one row is not enough");
+        h.begin_row();
+        h.step(0, 1, 0.7, 1.0);
+        h.row_end(1);
+        let ev = h.take_events();
+        assert_eq!(ev.len(), 1);
+        assert!(ev[0].down);
+        assert_eq!(ev[0].cmd, 0);
+        // Keep the hold alive while the score stays high.
+        h.begin_row();
+        h.step(0, 2, 0.7, 1.0);
+        h.row_end(2);
+        assert!(h.take_events().is_empty());
+        // Three silent rows -> release.
+        for g in 3..6 {
+            h.begin_row();
+            h.step(0, g, 0.0, 0.0);
+            h.row_end(g);
+        }
+        let ev = h.take_events();
+        assert_eq!(ev.len(), 1);
+        assert!(!ev[0].down);
+        assert_eq!(ev[0].reason, "silence");
+    }
+
+    #[test]
+    fn hold_picks_the_highest_score_and_is_single_active() {
+        let mut h = hold_for_test(2);
+        h.begin_row();
+        h.step(0, 0, 0.65, 1.0);
+        h.step(1, 0, 0.9, 1.0);
+        h.row_end(0);
+        h.begin_row();
+        h.step(0, 1, 0.65, 1.0);
+        h.step(1, 1, 0.9, 1.0);
+        h.row_end(1);
+        let ev = h.take_events();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].cmd, 1, "the higher score wins");
+        // The other command cannot open while one is active.
+        h.begin_row();
+        h.step(0, 2, 0.95, 1.0);
+        h.row_end(2);
+        assert!(h.take_events().is_empty());
+        h.force_release("finish");
+        let ev = h.take_events();
+        assert_eq!(ev.len(), 1);
+        assert!(!ev[0].down);
     }
 }

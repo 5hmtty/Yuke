@@ -55,18 +55,18 @@ pub struct LiveProcessor {
     pub emit_keys: bool, // false = replay mode (record only, no real key presses)
     pub enabled: std::sync::Arc<std::sync::atomic::AtomicBool>, // Global switch (shared by the settings page and the hotkey)
     pub key_events: Vec<(i64, &'static str, String, String, f64)>,
-    vad_gate: bool,     // Silero non-speech veto (no speech in the trigger window -> veto)
-    sv_gate: bool,      // Speaker-verification veto (voiceprint in the trigger window != enrolled speaker -> veto)
-    sv_threshold: f32,  // Voiceprint veto threshold (default 0.35; env VIQ_SV_GATE_THR)
+    vad_gate: bool, // Silero non-speech veto (no speech in the trigger window -> veto)
+    sv_gate: bool, // Speaker-verification veto (voiceprint in the trigger window != enrolled speaker -> veto)
+    sv_threshold: f32, // Voiceprint veto threshold (default 0.35; env VIQ_SV_GATE_THR)
     vad_threshold: f32, // VAD per-frame speech probability threshold (default 0.5)
     vad: Option<crate::silero::SileroVad>,
     sv: Option<crate::sv::SvGate>,
-    veto_ring: Vec<f32>,       // 16 kHz audio ring (<=2 s) read by the veto checks
-    ring_base_sec: f64,        // Stream time in seconds of veto_ring[0]
+    veto_ring: Vec<f32>, // 16 kHz audio ring (<=2 s) read by the veto checks
+    ring_base_sec: f64,  // Stream time in seconds of veto_ring[0]
     pub keypress_count: usize, // Number of key presses executed (tap = press)
-    pub last_command: String,  // Most recently triggered command name
-    pub last_key: String,      // Most recently triggered key (shown in the UI)
-    pub last_volume: f32,      // RMS level of the latest audio block (shown in the UI)
+    pub last_command: String, // Most recently triggered command name
+    pub last_key: String, // Most recently triggered key (shown in the UI)
+    pub last_volume: f32, // RMS level of the latest audio block (shown in the UI)
     last_audible_frame: i64,
 
     pub swallowed_events: Vec<(i64, String)>, // Path completed but gating did not let it through (miss and debounce diagnostics); the cap truncates the head so it stays bounded (compact_event_logs)
@@ -74,7 +74,7 @@ pub struct LiveProcessor {
     pub debug_events: Vec<String>, // Ring buffer of decision detail (per-frame gating decisions, at most 20000 entries)
 
     // Energy timeline: per-block RMS + VAD state + onset rise, used by gating and to align triggers with the energy curve
-    block_counter: u64,            // Audio block counter (50 ms per block, used to derive the timeline)
+    block_counter: u64, // Audio block counter (50 ms per block, used to derive the timeline)
     pub energy_trace: Vec<String>, // Ring buffer of energy log lines (capped at 40000)
 
     buf_base_frame: usize, // Absolute frame number at the start of audio_buffer (updated on trim)
@@ -85,6 +85,14 @@ pub struct LiveProcessor {
     passcode_cmd: String,
 
     toggle_held: HashMap<String, String>,
+
+    /// Sustained-hold route state (one active hold at a time; the mouth is single-threaded).
+    hold_cmd: Option<String>,
+    hold_key: Option<String>,
+    hold_throttle: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    hold_suppressed: u64,
+    command_to_hold_repeat: HashMap<String, u32>,
+    command_to_tap_hold: HashMap<String, u32>,
 
     command_to_macro: HashMap<String, Vec<crate::config::MacroAction>>,
     command_to_reentry: HashMap<String, String>,
@@ -134,10 +142,14 @@ pub fn run_macro(
         }
         match a {
             MacroAction::Down(k) => {
-                if emit {
-                    keys::key_down(k);
+                // The key lease table also makes a repeated down idempotent; avoid
+                // pushing duplicates so one up still releases the macro's lease.
+                if !stack.iter().any(|x| x == k) {
+                    if emit {
+                        keys::key_down(k);
+                    }
+                    stack.push(k.clone());
                 }
-                stack.push(k.clone());
             }
             MacroAction::Up(k) => {
                 if emit {
@@ -238,6 +250,16 @@ impl LiveProcessor {
             .iter()
             .map(|(name, s)| (name.clone(), s.reentry.clone()))
             .collect();
+        let command_to_hold_repeat: HashMap<String, u32> = cfg
+            .commands
+            .iter()
+            .map(|(name, c)| (name.clone(), c.hold_repeat_ms))
+            .collect();
+        let command_to_tap_hold: HashMap<String, u32> = cfg
+            .commands
+            .iter()
+            .map(|(name, c)| (name.clone(), c.tap_hold_ms))
+            .collect();
         let mut command_to_mutex: HashMap<String, Vec<String>> = HashMap::new();
         for (name, peers) in cfg.mutex_sets.iter() {
             for p in peers {
@@ -263,10 +285,33 @@ impl LiveProcessor {
             Some(md) => {
                 let names: Vec<String> = cfg.commands.keys().cloned().collect();
                 match crate::udkws_v2::Engine::from_model_dir_with(md, &names, &ov) {
-                    Ok(e) => Some(e),
+                    Ok(mut e) => {
+                        let routes: Vec<(String, crate::udkws_v2::Route)> = names
+                            .iter()
+                            .map(|n| {
+                                let hold = cfg
+                                    .commands
+                                    .get(n)
+                                    .map(|c| c.mode == "hold")
+                                    .unwrap_or(false);
+                                (
+                                    n.clone(),
+                                    if hold {
+                                        crate::udkws_v2::Route::Hold
+                                    } else {
+                                        crate::udkws_v2::Route::Nuclei
+                                    },
+                                )
+                            })
+                            .collect();
+                        e.set_routes(&routes);
+                        Some(e)
+                    }
                     Err(e) => {
                         eprintln!("[engine] engine construction failed: {e:#}");
-                        v2_error = Some(format!("engine construction failed; recognition is unavailable. Cause: {e:#}"));
+                        v2_error = Some(format!(
+                            "engine construction failed; recognition is unavailable. Cause: {e:#}"
+                        ));
                         None
                     }
                 }
@@ -336,6 +381,12 @@ impl LiveProcessor {
             v2_error,
             passcode_cmd: String::new(),
             toggle_held: HashMap::new(),
+            hold_cmd: None,
+            hold_key: None,
+            hold_throttle: None,
+            hold_suppressed: 0,
+            command_to_hold_repeat,
+            command_to_tap_hold,
             diag_heartbeat: std::time::Instant::now(),
             command_to_macro,
             command_to_reentry,
@@ -436,6 +487,12 @@ impl LiveProcessor {
         for p in peers {
             if p == cmd {
                 continue;
+            }
+            if self.hold_cmd.as_deref() == Some(p.as_str()) {
+                self.release_hold("mutex");
+                self.push_debug(format!(
+                    "[mutex] frame={frame} cmd={cmd} -> releasing held command {p}"
+                ));
             }
             // 1) toggle is holding -> release (reverse-release semantics live in keys::key_up)
             if let Some(held) = self.toggle_held.remove(&p) {
@@ -597,6 +654,12 @@ impl LiveProcessor {
                 .filter(|v| v.is_streaming())
                 .map(|v| v.poll())
                 .unwrap_or_default();
+            let holds = self
+                .v2
+                .as_mut()
+                .map(|v| v.take_hold_events())
+                .unwrap_or_default();
+            self.emit_hold_events(holds);
             self.emit_v2_triggers(trigs);
         }
         self.compact_event_logs();
@@ -622,6 +685,7 @@ impl LiveProcessor {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
         if !enabled {
             self.release_all_toggles();
+            self.release_all_holds();
         }
     }
 
@@ -645,7 +709,9 @@ impl LiveProcessor {
             match crate::silero::SileroVad::load(&assets.join("silero_vad.onnx"), 16000) {
                 Ok(v) => {
                     self.vad = Some(v);
-                    self.push_debug("[veto] Silero VAD loaded (non-speech triggers will be blocked)".into());
+                    self.push_debug(
+                        "[veto] Silero VAD loaded (non-speech triggers will be blocked)".into(),
+                    );
                 }
                 Err(e) => {
                     self.vad_gate = false;
@@ -670,7 +736,9 @@ impl LiveProcessor {
                         Err(e) => {
                             self.sv_gate = false;
                             eprintln!("[veto] failed to load the voiceprint gate; disabled: {e:#}");
-                            self.push_debug(format!("[veto] failed to load the voiceprint gate; disabled: {e:#}"));
+                            self.push_debug(format!(
+                                "[veto] failed to load the voiceprint gate; disabled: {e:#}"
+                            ));
                         }
                     }
                 }
@@ -733,17 +801,119 @@ impl LiveProcessor {
         true
     }
 
+    fn emit_hold_events(&mut self, events: Vec<crate::udkws_v2::HoldEvent>) {
+        for e in events {
+            let frame = e.t as i64;
+            if e.down {
+                if self.hold_cmd.is_some() {
+                    self.push_debug(format!(
+                        "[hold] ignore down {} while {} is active",
+                        e.cmd,
+                        self.hold_cmd.as_deref().unwrap_or("?")
+                    ));
+                    continue;
+                }
+                let key = self.command_to_key.get(&e.cmd).cloned().unwrap_or_default();
+                if key.is_empty() {
+                    continue;
+                }
+                self.release_mutex_peers(&e.cmd, frame);
+                let repeat = self
+                    .command_to_hold_repeat
+                    .get(&e.cmd)
+                    .copied()
+                    .unwrap_or(0);
+                if repeat == 0 {
+                    if self.emit_keys {
+                        keys::key_down(&key);
+                    }
+                } else if self.emit_keys {
+                    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let c = cancel.clone();
+                    let k = key.clone();
+                    let wait = repeat.saturating_sub(30).max(1) as u64;
+                    std::thread::Builder::new()
+                        .name("hold-repeat".into())
+                        .spawn(move || {
+                            while !c.load(std::sync::atomic::Ordering::Relaxed) {
+                                keys::press_key_hold(&k, 30);
+                                std::thread::sleep(std::time::Duration::from_millis(wait));
+                            }
+                        })
+                        .ok();
+                    self.hold_throttle = Some(cancel);
+                }
+                self.key_events
+                    .push((frame, "down", key.clone(), e.cmd.clone(), e.score));
+                self.hold_cmd = Some(e.cmd.clone());
+                self.hold_key = Some(key.clone());
+                self.keypress_count += 1;
+                self.last_command = e.cmd.clone();
+                self.last_key = key.clone();
+                self.push_debug(format!(
+                    "[hold] down {} -> {} (score {:.3}, repeat {} ms)",
+                    e.cmd, key, e.score, repeat
+                ));
+            } else if self.hold_cmd.as_deref() == Some(e.cmd.as_str()) {
+                self.release_hold(e.reason);
+            }
+        }
+    }
+
+    fn release_hold(&mut self, reason: &'static str) {
+        let Some(cmd) = self.hold_cmd.take() else {
+            return;
+        };
+        let key = self.hold_key.take();
+        if let Some(cancel) = self.hold_throttle.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(key) = key {
+                // Throttle mode has no single physical key-up; record the logical end only.
+                self.key_events
+                    .push((self.global_frame, "up", key, cmd.clone(), 0.0));
+            }
+        } else if let Some(key) = key {
+            self.key_events
+                .push((self.global_frame, "up", key.clone(), cmd.clone(), 0.0));
+            if self.emit_keys {
+                keys::key_up(&key);
+            }
+        }
+        self.push_debug(format!("[hold] up {cmd} ({reason})"));
+    }
+
+    /// Release a hold on stop/reload/exit. Public because the UI owns those paths.
+    pub fn release_all_holds(&mut self) {
+        self.release_hold("stop");
+    }
+
+    pub fn hold_suppressed(&self) -> u64 {
+        self.hold_suppressed
+    }
+
     pub(crate) fn emit_v2_triggers(&mut self, trigs: Vec<crate::udkws_v2::Trigger>) {
         if self.diag_heartbeat.elapsed() >= std::time::Duration::from_secs(5) {
             self.diag_heartbeat = std::time::Instant::now();
             if let Some(v2) = &self.v2 {
                 if crate::udkws_v2::debug_log_on() {
                     let summary = v2.diag_summary();
-                    self.push_debug(format!("[heartbeat] level={:.4} {}", self.last_volume, summary));
+                    self.push_debug(format!(
+                        "[heartbeat] level={:.4} {}",
+                        self.last_volume, summary
+                    ));
                 }
             }
         }
         for tg in trigs {
+            if self.hold_cmd.is_some() {
+                self.hold_suppressed = self.hold_suppressed.saturating_add(1);
+                self.push_debug(format!(
+                    "[hold] suppressed {} while {} is held",
+                    tg.cmd,
+                    self.hold_cmd.as_deref().unwrap_or("?")
+                ));
+                continue;
+            }
             // Global switch: while paused nothing is keyed or recorded (same as the main path -- recognition continues, keys/events/slices are skipped)
             if !self.enabled.load(std::sync::atomic::Ordering::Relaxed) {
                 if !self.passcode_cmd.is_empty() && tg.cmd == self.passcode_cmd {
@@ -971,7 +1141,10 @@ impl LiveProcessor {
                             .spawn(move || {
                                 let rep = run_macro(&actions_t, emit, &cancel, true);
                                 if rep.cancelled {
-                                    eprintln!("[macro] {name_t} cancelled; released in reverse: {:?}", rep.released);
+                                    eprintln!(
+                                        "[macro] {name_t} cancelled; released in reverse: {:?}",
+                                        rep.released
+                                    );
                                 }
                                 running_thread.store(false, std::sync::atomic::Ordering::Relaxed);
                                 active_counter.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -980,7 +1153,10 @@ impl LiveProcessor {
                             running.store(false, std::sync::atomic::Ordering::Relaxed);
                             self.macro_active
                                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                            eprintln!("[macro] failed to spawn the execution thread for {} ({e}); the macro did not run", tg.cmd);
+                            eprintln!(
+                                "[macro] failed to spawn the execution thread for {} ({e}); the macro did not run",
+                                tg.cmd
+                            );
                         }
                     } else {
                         // replay (playback/offline): inline instantaneous execution (no keys, no sleeping) -- deterministic replay takes priority
@@ -1020,10 +1196,15 @@ impl LiveProcessor {
                         if self.emit_keys {
                             if self.live_streaming {
                                 let k = key.clone();
+                                let hold_ms = self
+                                    .command_to_tap_hold
+                                    .get(&tg.cmd)
+                                    .copied()
+                                    .unwrap_or(30) as u64;
                                 std::thread::Builder::new()
                                     .name("tap-key".into())
                                     .spawn(move || {
-                                        keys::press_key_hold(&k, 30);
+                                        keys::press_key_hold(&k, hold_ms);
                                     })
                                     .map_err(|e| eprintln!("[tap] spawn failed: {e}"))
                                     .ok();
@@ -1107,6 +1288,7 @@ impl LiveProcessor {
 impl Drop for LiveProcessor {
     fn drop(&mut self) {
         self.release_all_toggles();
+        self.release_all_holds();
         self.cancel_all_macros();
     }
 }
@@ -1237,6 +1419,40 @@ mod tests {
         }
     }
 
+    fn hold_edge(cmd: &str, down: bool) -> crate::udkws_v2::HoldEvent {
+        crate::udkws_v2::HoldEvent {
+            cmd: cmd.to_string(),
+            down,
+            score: 0.8,
+            t: 10,
+            reason: "trigger",
+        }
+    }
+
+    #[test]
+    fn hold_dispatch_is_single_active_and_suppresses_triggers() {
+        let mut p = make_proc("hold");
+        p.emit_hold_events(vec![hold_edge("alpha", true)]);
+        assert_eq!(p.hold_cmd.as_deref(), Some("alpha"));
+        assert_eq!(p.keypress_count, 1);
+        assert!(
+            p.key_events
+                .iter()
+                .any(|(_, act, key, cmd, _)| *act == "down" && key == "K1" && cmd == "alpha")
+        );
+        // A second down while active is ignored.
+        p.emit_hold_events(vec![hold_edge("alpha", true)]);
+        assert_eq!(p.keypress_count, 1);
+        // Nuclei triggers are dropped while holding.
+        p.emit_v2_triggers(vec![v2_trig(0.1, "alpha")]);
+        assert_eq!(p.hold_suppressed, 1);
+        assert_eq!(p.keypress_count, 1);
+        // Release clears the active hold and records an up event.
+        p.emit_hold_events(vec![hold_edge("alpha", false)]);
+        assert!(p.hold_cmd.is_none());
+        assert!(p.key_events.iter().any(|(_, act, _, _, _)| *act == "up"));
+    }
+
     /// Two commands on the same key: one event each, and slices and templates stay under their own command.
     #[test]
     fn v2_same_key_two_commands_record_own_cmd() {
@@ -1245,8 +1461,14 @@ mod tests {
         assert_eq!(proc.key_events.len(), 2, "one event recorded per command");
         assert_eq!(proc.key_events[0].2, "K1", "same key K1");
         assert_eq!(proc.key_events[1].2, "K1", "same key K1");
-        assert_eq!(proc.key_events[0].3, "alpha", "the first nucleus must carry its own command");
-        assert_eq!(proc.key_events[1].3, "beta", "the second nucleus must carry its own command");
+        assert_eq!(
+            proc.key_events[0].3, "alpha",
+            "the first nucleus must carry its own command"
+        );
+        assert_eq!(
+            proc.key_events[1].3, "beta",
+            "the second nucleus must carry its own command"
+        );
     }
 
     /// Listening state (enabled=false with a passcode configured): a passcode hit only advances
@@ -1259,13 +1481,28 @@ mod tests {
         proc.set_enabled(false);
         // A non-passcode command first: still swallowed, zero output and zero count
         proc.emit_v2_triggers(vec![v2_trig(1.0, "alpha")]);
-        assert_eq!(proc.keypress_count, 0, "a non-passcode hit must not advance the count");
-        assert!(proc.key_events.is_empty(), "a non-passcode hit produces no key output");
-        assert!(proc.last_command.is_empty(), "a non-passcode hit must not touch the last command");
+        assert_eq!(
+            proc.keypress_count, 0,
+            "a non-passcode hit must not advance the count"
+        );
+        assert!(
+            proc.key_events.is_empty(),
+            "a non-passcode hit produces no key output"
+        );
+        assert!(
+            proc.last_command.is_empty(),
+            "a non-passcode hit must not touch the last command"
+        );
         // Passcode hit: advances the count and last command, but zero keys and zero events (the UI frame flips the switch on that)
         proc.emit_v2_triggers(vec![v2_trig(2.0, "pass")]);
-        assert_eq!(proc.keypress_count, 1, "a passcode hit must advance the count (the dispatch criterion)");
-        assert_eq!(proc.last_command, "pass", "the last command must be the passcode");
+        assert_eq!(
+            proc.keypress_count, 1,
+            "a passcode hit must advance the count (the dispatch criterion)"
+        );
+        assert_eq!(
+            proc.last_command, "pass",
+            "the last command must be the passcode"
+        );
         assert!(
             proc.key_events.is_empty(),
             "a passcode hit produces no key output (mute semantics)"
@@ -1273,7 +1510,10 @@ mod tests {
         // Another non-passcode command: still swallowed
         proc.emit_v2_triggers(vec![v2_trig(3.0, "alpha")]);
         assert_eq!(proc.keypress_count, 1);
-        assert_eq!(proc.last_command, "pass", "a non-passcode command must not overwrite the last command");
+        assert_eq!(
+            proc.last_command, "pass",
+            "a non-passcode command must not overwrite the last command"
+        );
         assert!(proc.key_events.is_empty());
     }
 
@@ -1282,11 +1522,20 @@ mod tests {
     #[test]
     fn disabled_no_passcode_keeps_full_swallow() {
         let mut proc = make_v2_proc();
-        assert!(proc.passcode_cmd.is_empty(), "no passcode configured by default");
+        assert!(
+            proc.passcode_cmd.is_empty(),
+            "no passcode configured by default"
+        );
         proc.set_enabled(false);
         proc.emit_v2_triggers(vec![v2_trig(1.0, "pass"), v2_trig(2.0, "alpha")]);
-        assert_eq!(proc.keypress_count, 0, "no passcode: the disabled state swallows everything (legacy behaviour)");
-        assert!(proc.last_command.is_empty(), "no passcode: the last command must not change");
+        assert_eq!(
+            proc.keypress_count, 0,
+            "no passcode: the disabled state swallows everything (legacy behaviour)"
+        );
+        assert!(
+            proc.last_command.is_empty(),
+            "no passcode: the last command must not change"
+        );
         assert!(proc.key_events.is_empty(), "no passcode: zero key output");
     }
 
@@ -1299,8 +1548,14 @@ mod tests {
         proc.set_enabled(false);
         proc.set_passcode_cmd("");
         proc.emit_v2_triggers(vec![v2_trig(1.0, "pass")]);
-        assert_eq!(proc.keypress_count, 0, "after clearing the passcode the disabled state swallows everything");
-        assert!(proc.last_command.is_empty(), "after clearing the passcode the last command must not change");
+        assert_eq!(
+            proc.keypress_count, 0,
+            "after clearing the passcode the disabled state swallows everything"
+        );
+        assert!(
+            proc.last_command.is_empty(),
+            "after clearing the passcode the last command must not change"
+        );
     }
 
     #[test]
@@ -1327,8 +1582,15 @@ mod tests {
             proc.keypress_count, 15000,
             "the trigger count must be unaffected by truncation"
         );
-        assert_eq!(proc.swallowed_count, 15000, "the swallowed total must be unaffected by truncation");
-        assert_eq!(proc.key_events.last().unwrap().0, 14999, "the tail window is complete");
+        assert_eq!(
+            proc.swallowed_count, 15000,
+            "the swallowed total must be unaffected by truncation"
+        );
+        assert_eq!(
+            proc.key_events.last().unwrap().0,
+            14999,
+            "the tail window is complete"
+        );
         assert_eq!(
             proc.swallowed_events.last().unwrap().0,
             14999,
@@ -1412,7 +1674,10 @@ mod tests {
         ];
         let rep = run_macro(&actions, false, &AtomicBool::new(false), true);
         assert!(!rep.cancelled);
-        assert!(rep.released.is_empty(), "a complete run must leave nothing on the stack");
+        assert!(
+            rep.released.is_empty(),
+            "a complete run must leave nothing on the stack"
+        );
         // Mid-run cancel: exits at a wait step and releases, in reverse, every key that went down but not up
         let actions = vec![
             MacroAction::Down("B".into()),
@@ -1455,12 +1720,26 @@ mod tests {
         assert_eq!(proc.key_events[0].1, "macro");
         assert_eq!(proc.key_events[0].2, "3 actions");
         assert_eq!(proc.keypress_count, 1);
-        assert!(proc.macro_is_running("alpha"), "live mode must spawn an execution thread");
+        assert!(
+            proc.macro_is_running("alpha"),
+            "live mode must spawn an execution thread"
+        );
         // Re-entry: the new trigger is ignored -- no event, no count, one status-bar notice
         proc.emit_v2_triggers(vec![v2_trig(2.0, "alpha")]);
-        assert_eq!(proc.key_events.len(), 1, "re-entry must not record another event");
-        assert_eq!(proc.keypress_count, 1, "re-entry must not advance the count");
-        assert_eq!(proc.macro_notices.len(), 1, "re-entry must raise one UI notice");
+        assert_eq!(
+            proc.key_events.len(),
+            1,
+            "re-entry must not record another event"
+        );
+        assert_eq!(
+            proc.keypress_count, 1,
+            "re-entry must not advance the count"
+        );
+        assert_eq!(
+            proc.macro_notices.len(),
+            1,
+            "re-entry must raise one UI notice"
+        );
         // Wait for the first run to finish (400 ms wait plus margin) -> the running flag clears itself -> triggering is allowed again
         for _ in 0..40 {
             if !proc.macro_is_running("alpha") {
@@ -1473,9 +1752,17 @@ mod tests {
             "the running flag must clear itself when the macro thread ends"
         );
         proc.emit_v2_triggers(vec![v2_trig(3.0, "alpha")]);
-        assert_eq!(proc.key_events.len(), 2, "a trigger after the run completes must be allowed");
+        assert_eq!(
+            proc.key_events.len(),
+            2,
+            "a trigger after the run completes must be allowed"
+        );
         assert_eq!(proc.keypress_count, 2);
-        assert_eq!(proc.macro_notices.len(), 1, "a non-re-entry trigger must not add a notice");
+        assert_eq!(
+            proc.macro_notices.len(),
+            1,
+            "a non-re-entry trigger must not add a notice"
+        );
         // Cancel a running instance (the same entry point as stop-recognition and delete-command): token set -> thread exits
         proc.cancel_all_macros();
         for _ in 0..40 {
@@ -1484,21 +1771,31 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert!(!proc.macro_is_running("alpha"), "the running flag must be cleared after cancelling");
+        assert!(
+            !proc.macro_is_running("alpha"),
+            "the running flag must be cleared after cancelling"
+        );
     }
 
     /// replay (playback/offline): the macro runs inline and instantaneously -- records the event and advances the count, but spawns no thread
     #[test]
     fn macro_replay_mode_inline_records_event_no_thread() {
         let mut proc = make_macro_proc(false);
-        assert!(!proc.live_streaming, "set_replay_mode must turn off live thread mode");
+        assert!(
+            !proc.live_streaming,
+            "set_replay_mode must turn off live thread mode"
+        );
         let t0 = std::time::Instant::now();
         proc.emit_v2_triggers(vec![v2_trig(1.0, "alpha")]);
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(500),
             "inline execution does not sleep"
         );
-        assert_eq!(proc.key_events.len(), 1, "replay also records one event for the whole macro");
+        assert_eq!(
+            proc.key_events.len(),
+            1,
+            "replay also records one event for the whole macro"
+        );
         assert_eq!(proc.key_events[0].1, "macro");
         assert_eq!(proc.keypress_count, 1);
         assert!(!proc.macro_is_running("alpha"), "replay spawns no thread");
@@ -1511,17 +1808,43 @@ mod tests {
         for i in 0..MACRO_MAX_CONCURRENT {
             proc.emit_v2_triggers(vec![v2_trig(1.0 + i as f64 * 0.1, "alpha")]);
         }
-        assert_eq!(proc.key_events.len(), 4, "under the concurrent policy a trigger while running is not ignored");
+        assert_eq!(
+            proc.key_events.len(),
+            4,
+            "under the concurrent policy a trigger while running is not ignored"
+        );
         assert_eq!(proc.keypress_count, 4);
-        assert_eq!(proc.macro_active_count(), 4, "four instances must stay alive concurrently");
+        assert_eq!(
+            proc.macro_active_count(),
+            4,
+            "four instances must stay alive concurrently"
+        );
         assert!(proc.macro_notices.is_empty(), "no notice below the cap");
         // Fifth trigger: the global cap is reached -> treated as ignored (no event, no count, one notice)
         proc.emit_v2_triggers(vec![v2_trig(2.0, "alpha")]);
-        assert_eq!(proc.key_events.len(), 4, "a trigger over the cap must not record another event");
-        assert_eq!(proc.keypress_count, 4, "a trigger over the cap must not advance the count");
-        assert_eq!(proc.macro_notices.len(), 1, "reaching the cap must raise one notice");
-        assert_eq!(proc.macro_notices[0].1, "cap", "the notice kind must be the concurrency cap");
-        assert_eq!(proc.macro_active_count(), 4, "a trigger over the cap must not add an instance");
+        assert_eq!(
+            proc.key_events.len(),
+            4,
+            "a trigger over the cap must not record another event"
+        );
+        assert_eq!(
+            proc.keypress_count, 4,
+            "a trigger over the cap must not advance the count"
+        );
+        assert_eq!(
+            proc.macro_notices.len(),
+            1,
+            "reaching the cap must raise one notice"
+        );
+        assert_eq!(
+            proc.macro_notices[0].1, "cap",
+            "the notice kind must be the concurrency cap"
+        );
+        assert_eq!(
+            proc.macro_active_count(),
+            4,
+            "a trigger over the cap must not add an instance"
+        );
         // cancel_all_macros cancels everything (including registry instances) -> the active count returns to zero
         proc.cancel_all_macros();
         for _ in 0..60 {
@@ -1530,18 +1853,32 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert_eq!(proc.macro_active_count(), 0, "a full cancel must reset the active count to zero");
+        assert_eq!(
+            proc.macro_active_count(),
+            0,
+            "a full cancel must reset the active count to zero"
+        );
     }
 
     #[test]
     fn macro_interrupt_policy_cancels_old_and_spawns_new() {
         let mut proc = make_macro_proc_with("interrupt", true, 400);
         proc.emit_v2_triggers(vec![v2_trig(1.0, "alpha")]);
-        assert!(proc.macro_is_running("alpha"), "the first trigger must spawn an execution thread");
+        assert!(
+            proc.macro_is_running("alpha"),
+            "the first trigger must spawn an execution thread"
+        );
         // Triggering while running: interrupts the old instance and spawns a new one (records the event, advances the count, no ignore notice)
         proc.emit_v2_triggers(vec![v2_trig(2.0, "alpha")]);
-        assert_eq!(proc.key_events.len(), 2, "an interrupt-policy trigger is not ignored");
-        assert_eq!(proc.keypress_count, 2, "an interrupt-policy trigger advances the count normally");
+        assert_eq!(
+            proc.key_events.len(),
+            2,
+            "an interrupt-policy trigger is not ignored"
+        );
+        assert_eq!(
+            proc.keypress_count, 2,
+            "an interrupt-policy trigger advances the count normally"
+        );
         assert!(
             proc.macro_notices.is_empty(),
             "interrupt raises no ignore or cap notice"
@@ -1570,6 +1907,10 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert_eq!(proc.macro_active_count(), 0, "the active count must return to zero after cancelling");
+        assert_eq!(
+            proc.macro_active_count(),
+            0,
+            "the active count must return to zero after cancelling"
+        );
     }
 }

@@ -52,7 +52,7 @@ if ($proc) { Write-Error "yuke.exe is running (PID $($proc.Id -join ',')) - clos
 
 # Clean the output directory with a whitelist: app files only; UserData is excluded by default.
 $Stale = @("yuke.exe", "onnxruntime.dll", "onnxruntime_providers_shared.dll",
-           "lang", "yuke.pak", "model", "assets", "LICENSE", "ATTRIBUTIONS.md")
+           "lang", "yuke.pak", "model", "assets", "licenses", "LICENSE", "ATTRIBUTIONS.md")
 if (-not $KeepUserData) { $Stale += "UserData" }
 if (Test-Path $OutDir) {
     foreach ($f in $Stale) {
@@ -72,6 +72,14 @@ Copy-Item (Join-Path $Root "lang") (Join-Path $OutDir "lang") -Recurse -Force
 # ── licence / attribution ──
 Copy-Item (Join-Path $Root "LICENSE") $OutDir -Force
 Copy-Item (Join-Path $Root "ATTRIBUTIONS.md") $OutDir -Force
+$LicDir = Join-Path $OutDir "licenses"
+New-Item -ItemType Directory -Force -Path $LicDir | Out-Null
+if (Test-Path (Join-Path $Root "assets\licenses")) {
+    Copy-Item (Join-Path $Root "assets\licenses\*") $LicDir -Force
+}
+if (Test-Path (Join-Path $Root "assets\fonts\OFL.txt")) {
+    Copy-Item (Join-Path $Root "assets\fonts\OFL.txt") (Join-Path $LicDir "Inter-OFL.txt") -Force
+}
 
 # ── yuke.pak: model (encoders) + assets (veto-layer models), plaintext payload ──
 $PakSrc = Join-Path $env:TEMP ("yuke_pak_src_" + [guid]::NewGuid().ToString("N").Substring(0, 8))

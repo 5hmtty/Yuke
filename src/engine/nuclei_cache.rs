@@ -9,7 +9,7 @@
 use anyhow::Context;
 use std::collections::{BTreeMap, HashMap};
 
-const CACHE_VERSION: u32 = 6; // 6: template row times unified on the 80 ms grid (rows8)
+const CACHE_VERSION: u32 = 7; // 7: identity-window default changed (0.16 -> 0.04)
 
 fn cache_version() -> u32 {
     CACHE_VERSION

@@ -266,6 +266,8 @@ pub mod k {
     pub const MSG_SEND_NO_TARGET: &str = "msg_send_no_target";
     /// Settings saved
     pub const MSG_SETTINGS_SAVED: &str = "msg_settings_saved";
+    /// Tap hold set to {ms} ms
+    pub const MSG_TAP_HOLD_SET: &str = "msg_tap_hold_set";
     /// Generating voice template for {cmd} ({n} recordings)
     pub const MSG_TEMPLATE_BUILD_START: &str = "msg_template_build_start";
     /// Building voice template for "{cmd}" in background ({n} recordings, encoding)…
@@ -430,6 +432,10 @@ pub mod k {
     pub const UI_HINT_GATE_MANUAL_START: &str = "ui_hint_gate_manual_start";
     /// Activation gate: -75 to -15 (blank = -50)
     pub const UI_HINT_GATE_RANGE: &str = "ui_hint_gate_range";
+    /// Hold while the sound continues
+    pub const UI_HINT_HOLD_ROUTE: &str = "ui_hint_hold_route";
+    /// Checked: drag to move, drag corners/edges to resize
+    pub const UI_HINT_HUD_EDIT: &str = "ui_hint_hud_edit";
     /// Handled by the macro
     pub const UI_HINT_KEY_BY_MACRO: &str = "ui_hint_key_by_macro";
     /// key (e.g. B or CTRL+H)
@@ -474,10 +480,10 @@ pub mod k {
     pub const UI_HINT_REFRACTORY: &str = "ui_hint_refractory";
     /// Faster feels snappier; slower is more accurate. Restart to apply; templates rebuild automatically.
     pub const UI_HINT_RESPONSIVENESS: &str = "ui_hint_responsiveness";
-    /// Speaker model missing; speaker verification is unavailable
-    pub const UI_HINT_SV_MODEL_MISSING: &str = "ui_hint_sv_model_missing";
     /// Presses the key once on trigger
     pub const UI_HINT_TAP: &str = "ui_hint_tap";
+    /// Key-down duration (ms)
+    pub const UI_HINT_TAP_HOLD: &str = "ui_hint_tap_hold";
     /// Press on trigger, release on the next trigger
     pub const UI_HINT_TOGGLE_PRESS: &str = "ui_hint_toggle_press";
     /// Say this command = toggle the global key switch
@@ -500,6 +506,14 @@ pub mod k {
     pub const UI_LBL_GROUP: &str = "ui_lbl_group";
     /// Group name:
     pub const UI_LBL_GROUP_NAME: &str = "ui_lbl_group_name";
+    /// Repeat interval:
+    pub const UI_LBL_HOLD_REPEAT: &str = "ui_lbl_hold_repeat";
+    /// Key HUD
+    pub const UI_LBL_HUD: &str = "ui_lbl_hud";
+    /// Edit HUD
+    pub const UI_LBL_HUD_EDIT: &str = "ui_lbl_hud_edit";
+    /// HUD opacity:
+    pub const UI_LBL_HUD_OPACITY: &str = "ui_lbl_hud_opacity";
     /// Key mapping:
     pub const UI_LBL_KEY_MAPPING: &str = "ui_lbl_key_mapping";
     /// Key mode:
@@ -572,6 +586,10 @@ pub mod k {
     pub const UI_OPT_ENROLLED: &str = "ui_opt_enrolled";
     /// Hold to pause
     pub const UI_OPT_HOLD_PAUSE: &str = "ui_opt_hold_pause";
+    /// Keep held
+    pub const UI_OPT_HOLD_REPEAT_OFF: &str = "ui_opt_hold_repeat_off";
+    /// Hold
+    pub const UI_OPT_HOLD_ROUTE: &str = "ui_opt_hold_route";
     /// Hold to talk
     pub const UI_OPT_HOLD_TALK: &str = "ui_opt_hold_talk";
     /// Learned

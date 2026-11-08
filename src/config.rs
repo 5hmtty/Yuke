@@ -28,7 +28,12 @@ pub fn aec_mode() -> u8 {
     std::env::var("VIQ_AEC_MODE")
         .ok()
         .and_then(|v| v.trim().parse::<u8>().ok())
-        .map(|m| match m { 1 => 1, 3 => 3, 2 => 3, _ => 0 })
+        .map(|m| match m {
+            1 => 1,
+            3 => 3,
+            2 => 3,
+            _ => 0,
+        })
         .unwrap_or(0)
 }
 
@@ -109,6 +114,11 @@ pub fn judge_path_report(
 pub struct Command {
     pub key: String,
     pub mode: String,
+    /// Hold route only: 0 = keep the key down until release; > 0 = repeat-press
+    /// at this interval (ms) while the hold is active.
+    pub hold_repeat_ms: u32,
+    /// Tap mode: key-down duration before the release (ms).
+    pub tap_hold_ms: u32,
 }
 
 /// Maximum number of macro actions (guards against absurdly long sequences from a bad configuration)
@@ -159,7 +169,10 @@ fn macro_key_from_obj(
         return Err(format!("macro action {} is missing a key", idx + 1));
     }
     if k.len() > 32 {
-        return Err(format!("macro action {} has a key longer than 32 characters", idx + 1));
+        return Err(format!(
+            "macro action {} has a key longer than 32 characters",
+            idx + 1
+        ));
     }
     Ok(k.to_uppercase())
 }
@@ -175,12 +188,17 @@ pub fn macro_action_ms(a: &MacroAction) -> u64 {
 pub fn parse_macro_json(v: &serde_json::Value) -> Result<Vec<MacroAction>, String> {
     let arr = v.as_array().ok_or("macro is not an array")?;
     if arr.len() > MACRO_MAX_ACTIONS {
-        return Err(format!("action count {} exceeds the limit {MACRO_MAX_ACTIONS}", arr.len()));
+        return Err(format!(
+            "action count {} exceeds the limit {MACRO_MAX_ACTIONS}",
+            arr.len()
+        ));
     }
     let mut total_ms = 0u64;
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
-        let obj = item.as_object().ok_or(format!("item {} is not an object", i + 1))?;
+        let obj = item
+            .as_object()
+            .ok_or(format!("item {} is not an object", i + 1))?;
         let action = obj
             .get("action")
             .and_then(|x| x.as_str())
@@ -217,7 +235,9 @@ pub fn parse_macro_json(v: &serde_json::Value) -> Result<Vec<MacroAction>, Strin
         out.push(a);
     }
     if total_ms > MACRO_MAX_TOTAL_MS {
-        return Err(format!("total duration {total_ms} ms exceeds the limit {MACRO_MAX_TOTAL_MS} ms"));
+        return Err(format!(
+            "total duration {total_ms} ms exceeds the limit {MACRO_MAX_TOTAL_MS} ms"
+        ));
     }
     Ok(out)
 }
@@ -404,7 +424,26 @@ impl CommandConfig {
                         }
                     }
                 }
-                commands.insert(name.clone(), Command { key, mode });
+                commands.insert(
+                    name.clone(),
+                    Command {
+                        key,
+                        mode: mode.clone(),
+                        hold_repeat_ms: if mode == "hold" {
+                            cfg.get("hold_repeat_ms")
+                                .and_then(|v| v.as_u64())
+                                .map(|v| v.clamp(30, 2000) as u32)
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        },
+                        tap_hold_ms: cfg
+                            .get("tap_hold_ms")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v.clamp(1, 1000) as u32)
+                            .unwrap_or(30),
+                    },
+                );
                 if !macro_actions.is_empty() {
                     macro_seqs.insert(
                         name.clone(),
@@ -458,6 +497,26 @@ mod tests {
         })
     }
 
+    #[test]
+    fn hold_repeat_parses_only_for_hold_mode_and_clamps() {
+        let mut raw = base_cfg();
+        raw["commands"]["walk"] = serde_json::json!({
+            "enabled": true, "key": "W", "mode": "hold", "hold_repeat_ms": 10
+        });
+        raw["commands"]["fire"] = serde_json::json!({
+            "enabled": true, "key": "F", "mode": "hold", "hold_repeat_ms": 120
+        });
+        raw["commands"]["tap"] = serde_json::json!({
+            "enabled": true, "key": "T", "mode": "tap", "hold_repeat_ms": 200, "tap_hold_ms": 60
+        });
+        let cfg = CommandConfig::from_values(raw).unwrap();
+        assert_eq!(cfg.commands["walk"].hold_repeat_ms, 30, "clamped to the minimum");
+        assert_eq!(cfg.commands["fire"].hold_repeat_ms, 120);
+        assert_eq!(cfg.commands["tap"].hold_repeat_ms, 0, "non-hold modes ignore it");
+        assert_eq!(cfg.commands["ok"].tap_hold_ms, 30, "tap duration defaults to 30 ms");
+        assert_eq!(cfg.commands["tap"].tap_hold_ms, 60);
+    }
+
     /// Decision-path report: names enabled commands without a pronunciation template; reports unavailable honestly when the engine was not built.
     #[test]
     fn judge_path_report_names_commands_without_templates() {
@@ -468,8 +527,14 @@ mod tests {
         assert!(on.contains("recognition=ready"), "{on}");
         assert!(on.contains("enabled commands 3"), "{on}");
         assert!(on.contains("templates cover 2"), "{on}");
-        assert!(on.contains("cmd1"), "should name the command without a template: {on}");
-        assert!(!on.contains("1, cmd1"), "1 has a template and must not be named: {on}");
+        assert!(
+            on.contains("cmd1"),
+            "should name the command without a template: {on}"
+        );
+        assert!(
+            !on.contains("1, cmd1"),
+            "1 has a template and must not be named: {on}"
+        );
         assert!(on.contains("regenerate their templates"), "{on}");
 
         let failed = judge_path_report(&enabled, &proto, false).join("\n");
@@ -477,7 +542,10 @@ mod tests {
         assert!(failed.contains("construction failed"), "{failed}");
 
         let ok = judge_path_report(&enabled[..1], &proto, true).join("\n");
-        assert!(!ok.contains("⚠"), "no warning when everything is covered: {ok}");
+        assert!(
+            !ok.contains("⚠"),
+            "no warning when everything is covered: {ok}"
+        );
 
         let none = judge_path_report(&[], &proto, true).join("\n");
         assert!(none.contains("no commands are enabled"), "{none}");
@@ -503,7 +571,10 @@ mod tests {
         .unwrap();
         assert!(!ensure_default_commands_file(md.to_str().unwrap()).unwrap());
         let txt2 = std::fs::read_to_string(md.join("commands.json")).unwrap();
-        assert!(txt2.contains("闪现"), "existing user data must never be overwritten by the factory file");
+        assert!(
+            txt2.contains("闪现"),
+            "existing user data must never be overwritten by the factory file"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -533,7 +604,10 @@ mod tests {
         // More than 64 actions
         let e = parse_macro_json(&mk(65)).unwrap_err();
         assert!(e.contains("exceeds the limit"), "{e}");
-        assert!(parse_macro_json(&mk(64)).is_ok(), "exactly 64 actions must be valid");
+        assert!(
+            parse_macro_json(&mk(64)).is_ok(),
+            "exactly 64 actions must be valid"
+        );
         // Total duration over 30 s (accumulated waits; a press counts as 60 ms)
         let heavy = serde_json::json!([{"action": "wait", "ms": 10000}, {"action": "wait", "ms": 10000},
             {"action": "wait", "ms": 10000}, {"action": "wait", "ms": 1}]);
@@ -556,7 +630,10 @@ mod tests {
             {"action":"wait","ms":9999},{"action":"press","key":"B"}]),
         )
         .unwrap_err();
-        assert!(e.contains("total duration"), "a press of 60 ms must count toward the total: {e}");
+        assert!(
+            e.contains("total duration"),
+            "a press of 60 ms must count toward the total: {e}"
+        );
         // Non-macro top-level structure
         assert!(parse_macro_json(&serde_json::json!({"action": "wait", "ms": 1})).is_err());
     }
@@ -639,7 +716,10 @@ mod tests {
         );
         // No mutex field anywhere in the file -> empty table (an old commands.json behaves exactly as before)
         let cfg2 = CommandConfig::from_values(base_cfg()).unwrap();
-        assert!(cfg2.mutex_sets.is_empty(), "a missing field means zero mutex sets");
+        assert!(
+            cfg2.mutex_sets.is_empty(),
+            "a missing field means zero mutex sets"
+        );
     }
 
     #[test]
@@ -692,7 +772,10 @@ mod tests {
             ]
         );
         assert_eq!(bad.len(), 2, "{bad:?}");
-        assert_eq!(bad[0].0, 6, "boom is on line 6 (blank/comment lines also count toward the line number)");
+        assert_eq!(
+            bad[0].0, 6,
+            "boom is on line 6 (blank/comment lines also count toward the line number)"
+        );
         assert_eq!(bad[0].1, MacroLineErr::UnknownAction { act: "boom".into() });
         assert_eq!(bad[1].0, 7, "wait 99999 is on line 7");
         assert_eq!(
@@ -729,14 +812,20 @@ mod tests {
             err("wait -1").remove(0).1,
             MacroLineErr::BadWait { arg: "-1".into() }
         );
-        assert!(err("down B\nwait 100").is_empty(), "valid lines must not produce errors");
+        assert!(
+            err("down B\nwait 100").is_empty(),
+            "valid lines must not produce errors"
+        );
     }
 
     /// Initials: `d/u/p/w` are equivalent to the full names, Chinese aliases are kept; export always uses the initial.
     #[test]
     fn macro_text_accepts_single_letter_abbreviations() {
         let (ok, bad) = parse_macro_text("d B\nu b\np ctrl+h\nw 300\nD SHIFT\nP F1\nW 0");
-        assert!(bad.is_empty(), "the initial must not produce invalid lines: {bad:?}");
+        assert!(
+            bad.is_empty(),
+            "the initial must not produce invalid lines: {bad:?}"
+        );
         assert_eq!(
             ok,
             vec![
@@ -750,7 +839,10 @@ mod tests {
             ]
         );
         let (ok2, bad2) = parse_macro_text("down B\nwait 50\n按下 C\n等待 10");
-        assert!(bad2.is_empty(), "full names and aliases must keep working: {bad2:?}");
+        assert!(
+            bad2.is_empty(),
+            "full names and aliases must keep working: {bad2:?}"
+        );
         assert_eq!(ok2.len(), 4);
         assert_eq!(
             parse_macro_text("w").1.remove(0).1,
@@ -764,9 +856,21 @@ mod tests {
 
     #[test]
     fn multi_override_applies_single_nucleus() {
-        assert_eq!(apply_multi_override(2, Some(false)), 1, "unchecked -> force single nucleus");
-        assert_eq!(apply_multi_override(2, None), 2, "auto -> use the template value");
-        assert_eq!(apply_multi_override(2, Some(true)), 2, "checked -> use the template value");
+        assert_eq!(
+            apply_multi_override(2, Some(false)),
+            1,
+            "unchecked -> force single nucleus"
+        );
+        assert_eq!(
+            apply_multi_override(2, None),
+            2,
+            "auto -> use the template value"
+        );
+        assert_eq!(
+            apply_multi_override(2, Some(true)),
+            2,
+            "checked -> use the template value"
+        );
         assert_eq!(
             apply_multi_override(1, Some(true)),
             1,
@@ -789,7 +893,11 @@ mod tests {
         assert_eq!(multi_override(dir, "c1"), Some(false));
         assert_eq!(multi_override(dir, "c2"), Some(true));
         assert_eq!(multi_override(dir, "c3"), None);
-        assert_eq!(multi_override(dir, "c4"), None, "a non-bool value does not count as an override");
+        assert_eq!(
+            multi_override(dir, "c4"),
+            None,
+            "a non-bool value does not count as an override"
+        );
         assert_eq!(multi_override(dir, "nope"), None);
         std::fs::remove_dir_all(&d).unwrap();
     }

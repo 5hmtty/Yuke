@@ -14,6 +14,7 @@ pub use platform::{elevate, keys, single_instance, update};
 
 mod config;
 mod crypto;
+mod hud;
 mod i18n_keys;
 mod lang;
 mod live;
@@ -38,7 +39,7 @@ fn apply_settings_env() {
         set_default("VIQ_ACT_GATE_AUTO", "1");
         set_default("VIQ_UDKWS_V2_MINCONF", "0.6");
         set_default("VIQ_ACT_GATE_DB", "-50");
-        set_default("VIQ_IDENT_FWD_SEC", "0.13");
+        set_default("VIQ_IDENT_FWD_SEC", "0.04");
         return;
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
@@ -84,7 +85,7 @@ fn apply_settings_env() {
         std::env::set_var("VIQ_AEC_MODE", format!("{aec_mode}"));
         std::env::set_var(
             "VIQ_IDENT_FWD_SEC",
-            format!("{}", gf("ident_fwd_sec", 0.13)),
+            format!("{}", gf("ident_fwd_sec", 0.04)),
         );
         std::env::set_var(
             "VIQ_ENCODER_NOISE",
@@ -407,7 +408,9 @@ mod pathunify_tests {
             "the parent must be the exe directory"
         );
         assert!(
-            res.warnings.iter().any(|w| w.contains("model directory missing")),
+            res.warnings
+                .iter()
+                .any(|w| w.contains("model directory missing")),
             "a missing model directory must be reported: {:?}",
             res.warnings
         );
@@ -430,7 +433,9 @@ mod pathunify_tests {
             res.warnings
         );
         assert!(
-            !res.warnings.iter().any(|w| w.contains("model directory missing")),
+            !res.warnings
+                .iter()
+                .any(|w| w.contains("model directory missing")),
             "an existing directory must not be reported missing: {:?}",
             res.warnings
         );
