@@ -318,6 +318,8 @@ pub mod k {
     pub const UI_BADGE_TEMPLATE_READY: &str = "ui_badge_template_ready";
     /// ＋ Add action
     pub const UI_BTN_ADD_ACTION: &str = "ui_btn_add_action";
+    /// Back
+    pub const UI_BTN_BACK: &str = "ui_btn_back";
     /// Cancel
     pub const UI_BTN_CANCEL: &str = "ui_btn_cancel";
     /// Capture key
@@ -340,6 +342,8 @@ pub mod k {
     pub const UI_BTN_DELETE: &str = "ui_btn_delete";
     /// Delete group
     pub const UI_BTN_DELETE_GROUP: &str = "ui_btn_delete_group";
+    /// Details
+    pub const UI_BTN_DETAILS: &str = "ui_btn_details";
     /// Download page
     pub const UI_BTN_DOWNLOAD_PAGE: &str = "ui_btn_download_page";
     /// Edit
@@ -420,14 +424,20 @@ pub mod k {
     pub const UI_HDR_EXPERIMENTAL: &str = "ui_hdr_experimental";
     /// General
     pub const UI_HDR_GENERAL: &str = "ui_hdr_general";
-    /// Keys
+    /// Voice & keys
     pub const UI_HDR_KEYS: &str = "ui_hdr_keys";
     /// Recognition
     pub const UI_HDR_RECOGNITION: &str = "ui_hdr_recognition";
     /// Continuous voice-command-to-key tool. Speak a word, press a key.
     pub const UI_HINT_APP_TAGLINE: &str = "ui_hint_app_tagline";
+    /// Manage pronunciations and key mappings
+    pub const UI_HINT_CMDS_SUBTITLE: &str = "ui_hint_cmds_subtitle";
     /// Input-mapping tool: follow the target game's terms of service — account risk is yours. Sends standard keyboard events only; no memory reading, no injection.
     pub const UI_HINT_DISCLAIMER_KEYS: &str = "ui_hint_disclaimer_keys";
+    /// No commands yet. Use "New command" to start.
+    pub const UI_HINT_EMPTY_CMDS: &str = "ui_hint_empty_cmds";
+    /// No triggers yet
+    pub const UI_HINT_EMPTY_LOG: &str = "ui_hint_empty_log";
     /// manual gate is the starting point
     pub const UI_HINT_GATE_MANUAL_START: &str = "ui_hint_gate_manual_start";
     /// Activation gate: -75 to -15 (blank = -50)
@@ -480,6 +490,8 @@ pub mod k {
     pub const UI_HINT_REFRACTORY: &str = "ui_hint_refractory";
     /// Faster feels snappier; slower is more accurate. Restart to apply; templates rebuild automatically.
     pub const UI_HINT_RESPONSIVENESS: &str = "ui_hint_responsiveness";
+    /// Audio, recognition and appearance
+    pub const UI_HINT_SETTINGS_SUBTITLE: &str = "ui_hint_settings_subtitle";
     /// Presses the key once on trigger
     pub const UI_HINT_TAP: &str = "ui_hint_tap";
     /// Key-down duration (ms)
@@ -498,6 +510,8 @@ pub mod k {
     pub const UI_LBL_AEC: &str = "ui_lbl_aec";
     /// Command
     pub const UI_LBL_CMD: &str = "ui_lbl_cmd";
+    /// Commands
+    pub const UI_LBL_COMMAND_LIST: &str = "ui_lbl_command_list";
     /// Game window:
     pub const UI_LBL_GAME_WINDOW: &str = "ui_lbl_game_window";
     /// Activation gate (dB):
@@ -508,11 +522,11 @@ pub mod k {
     pub const UI_LBL_GROUP_NAME: &str = "ui_lbl_group_name";
     /// Repeat interval:
     pub const UI_LBL_HOLD_REPEAT: &str = "ui_lbl_hold_repeat";
-    /// Key HUD
+    /// Key overlay
     pub const UI_LBL_HUD: &str = "ui_lbl_hud";
-    /// Edit HUD
+    /// Edit overlay
     pub const UI_LBL_HUD_EDIT: &str = "ui_lbl_hud_edit";
-    /// HUD opacity:
+    /// Overlay opacity:
     pub const UI_LBL_HUD_OPACITY: &str = "ui_lbl_hud_opacity";
     /// Key mapping:
     pub const UI_LBL_KEY_MAPPING: &str = "ui_lbl_key_mapping";
@@ -546,24 +560,26 @@ pub mod k {
     pub const UI_LBL_REENTRY: &str = "ui_lbl_reentry";
     /// Refractory (s):
     pub const UI_LBL_REFRACTORY: &str = "ui_lbl_refractory";
-    /// Fast
-    pub const UI_LBL_RESP_FAST: &str = "ui_lbl_resp_fast";
-    /// Slow
-    pub const UI_LBL_RESP_SLOW: &str = "ui_lbl_resp_slow";
     /// Responsiveness
     pub const UI_LBL_RESPONSIVENESS: &str = "ui_lbl_responsiveness";
     /// 🗣 Speaking
     pub const UI_LBL_SPEAKING: &str = "ui_lbl_speaking";
+    /// Loading
+    pub const UI_LBL_STATE_LOADING: &str = "ui_lbl_state_loading";
     /// Not running
     pub const UI_LBL_STATE_NOT_RUNNING: &str = "ui_lbl_state_not_running";
     /// Paused
     pub const UI_LBL_STATE_PAUSED: &str = "ui_lbl_state_paused";
     /// Recognizing
     pub const UI_LBL_STATE_RECOGNIZING: &str = "ui_lbl_state_recognizing";
+    /// Attention needed
+    pub const UI_LBL_STATUS_ATTENTION: &str = "ui_lbl_status_attention";
     /// Fired {n} · {k} enabled · {r} rejected
     pub const UI_LBL_SUMMARY: &str = "ui_lbl_summary";
     /// Support the developer:
     pub const UI_LBL_SUPPORT_DEV: &str = "ui_lbl_support_dev";
+    /// Theme color:
+    pub const UI_LBL_THEME_COLOR: &str = "ui_lbl_theme_color";
     /// Trigger log:
     pub const UI_LBL_TRIGGER_LOG: &str = "ui_lbl_trigger_log";
     /// Trigger mode:
@@ -584,6 +600,8 @@ pub mod k {
     pub const UI_OPT_DISABLED: &str = "ui_opt_disabled";
     /// Enrolled
     pub const UI_OPT_ENROLLED: &str = "ui_opt_enrolled";
+    /// Follow system
+    pub const UI_OPT_FOLLOW_SYSTEM: &str = "ui_opt_follow_system";
     /// Hold to pause
     pub const UI_OPT_HOLD_PAUSE: &str = "ui_opt_hold_pause";
     /// Keep held
@@ -630,6 +648,10 @@ pub mod k {
     pub const UI_OPT_TAP: &str = "ui_opt_tap";
     /// Toggle press
     pub const UI_OPT_TOGGLE_PRESS: &str = "ui_opt_toggle_press";
+    /// Collapse sidebar
+    pub const UI_SIDEBAR_COLLAPSE: &str = "ui_sidebar_collapse";
+    /// Expand sidebar
+    pub const UI_SIDEBAR_EXPAND: &str = "ui_sidebar_expand";
     /// Commands
     pub const UI_TAB_CMDS: &str = "ui_tab_cmds";
     /// Home
@@ -660,7 +682,7 @@ pub mod k {
     pub const UI_TBL_TIME: &str = "ui_tbl_time";
     /// Trigger mode
     pub const UI_TBL_TRIGGER_MODE: &str = "ui_tbl_trigger_mode";
-    /// About Yuke
+    /// About
     pub const UI_TTL_ABOUT: &str = "ui_ttl_about";
     /// Command "{phrase}"
     pub const UI_TTL_CMD: &str = "ui_ttl_cmd";
@@ -678,6 +700,8 @@ pub mod k {
     pub const UI_TTL_RENAME_GROUP: &str = "ui_ttl_rename_group";
     /// Startup failed
     pub const UI_TTL_STARTUP_FAILED: &str = "ui_ttl_startup_failed";
+    /// Status details
+    pub const UI_TTL_STATUS_DETAILS: &str = "ui_ttl_status_details";
     /// Text edit — {phrase}
     pub const UI_TTL_TEXT_EDIT: &str = "ui_ttl_text_edit";
 }

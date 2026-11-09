@@ -10,7 +10,7 @@ mod platform;
 
 pub use audio::{comm, mic_monitor, recordings, silero, sonora_aec};
 pub use engine::{auto_gate, features, gate, nuclei_cache, udkws_v2};
-pub use platform::{elevate, keys, single_instance, update};
+pub use platform::{accent, elevate, keys, single_instance, update};
 
 mod config;
 mod crypto;
@@ -210,6 +210,18 @@ fn align_cwd_to_exe() {
     }
 }
 
+#[cfg(windows)]
+fn init_dpi_awareness() {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    // eframe/winit may set this too, but doing it before the first window is
+    // created keeps 125%/150% scaling from shrinking the logical layout.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 fn init_ort() {
     if std::env::var_os("ORT_DYLIB_PATH").is_none() {
         if let Some(dll) = std::env::current_exe()
@@ -287,6 +299,8 @@ fn install_panic_hook() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    init_dpi_awareness();
     install_crash_hook();
     install_panic_hook();
     init_ort();

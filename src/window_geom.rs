@@ -36,8 +36,8 @@ pub const WORK_AREA_FALLBACK: WorkArea = WorkArea {
 /// Share of the screen the default size may occupy (width / height): used **only when the baseline does not fit**, to scale down proportionally.
 const DEFAULT_W_RATIO: f32 = 0.75;
 const DEFAULT_H_RATIO: f32 = 0.80;
-const REF_W: f32 = 720.0;
-const REF_H: f32 = 710.0;
+const REF_W: f32 = 900.0;
+const REF_H: f32 = 720.0;
 /// Scale ceiling = **1.0: never enlarge on big screens**, only scale down when the screen cannot fit the baseline.
 /// Rationale: enlarging the window without scaling the content just adds whitespace, so a slightly smaller default is better.
 const MAX_SCALE: f32 = 1.0;
@@ -239,7 +239,7 @@ mod tests {
         // 1366×768@125% -> logical ~1093×574 (taskbar excluded)
         let (w, h) = default_size(&area(1093.0, 574.0));
         assert!(h <= 574.0 && w <= 1093.0, "the default size must fit on a small screen: {w}x{h}");
-        // Large screen: held by MAX_SCALE -- 900×660 × 1.2 = 1080×792
+        // Large screen: held by MAX_SCALE -- 900×720 × 1.0 = 900×720
         let big = default_size(&area(3840.0, 2080.0));
         assert!(
             (big.0 - REF_W * MAX_SCALE).abs() < 0.01 && (big.1 - REF_H * MAX_SCALE).abs() < 0.01,

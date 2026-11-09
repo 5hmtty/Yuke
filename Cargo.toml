@@ -41,6 +41,10 @@ windows = { version = "0.58.0", features = [
     # AllowSetForegroundWindow: hand over foreground rights to the second instance
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell_PropertiesSystem",
+    # Windows system accent color (UISettings, WinRT)
+    "Foundation",
+    "UI_ViewManagement",
+    "Win32_System_WinRT",
     "implement",
 ] }
 # The #[implement] expansion references windows_core directly (macro hygiene); keep the same version explicit.
