@@ -4,10 +4,6 @@ use crate::i18n_keys::k;
 use crate::lang::t;
 use eframe::egui;
 
-/// Height to reserve below the mutex panel's list area (logical points): the "Save mutex / Close" row.
-/// The list then takes the remaining height and never pushes that button row out of the window.
-const MUTEX_FOOTER_H: f32 = 52.0;
-
 /// Remove first, then insert, and **decrement the insert index by 1 when `from < insert`**: removing the source row shifts every later index down by one;
 /// without that correction the row lands one slot past the target (the classic off-by-one in drag reordering).
 /// Out-of-range payloads are ignored (defensive against illegal payloads).
@@ -35,7 +31,87 @@ pub(super) fn macro_line_err_text(e: &crate::config::MacroLineErr) -> String {
 
 /// Append a run of hints **to the right of the last button** (pass them in visual left-to-right order).
 
-/// Overlong text is truncated via `Label::truncate`, so it never pushes the buttons out of the window.
+/// Compact, auto-sized dialog: a muted title, the body in a centred light container,
+/// and the footer buttons (right-aligned) below that container.
+fn dialog_shell(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    footer: DialogFooter,
+    body: impl FnOnce(&mut egui::Ui) -> bool, // true = Enter triggered the confirm action
+) -> DialogChoice {
+    let mut choice = DialogChoice::None;
+    egui::Window::new(title)
+        .id(egui::Id::new(id))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(width)
+        .default_height(120.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .min_width(width)
+        .max_width(width)
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.label(
+                egui::RichText::new(title)
+                    .size(14.0)
+                    .strong()
+                    .color(theme::MUTED),
+            );
+            ui.add_space(8.0);
+            // No fill: just an invisible auto-height grouping container.
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width((width - 24.0).max(120.0));
+                    if body(ui) {
+                        choice = DialogChoice::Confirm;
+                    }
+                });
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                match footer {
+                    DialogFooter::Single(label) => {
+                        if widgets::secondary_button(ui, &label).clicked() {
+                            choice = DialogChoice::Cancel;
+                        }
+                    }
+                    DialogFooter::ConfirmCancel {
+                        confirm,
+                        enabled,
+                        cancel,
+                    } => {
+                        if widgets::primary_button_enabled(ui, &confirm, enabled).clicked() {
+                            choice = DialogChoice::Confirm;
+                        }
+                        if widgets::secondary_button(ui, &cancel).clicked() {
+                            choice = DialogChoice::Cancel;
+                        }
+                    }
+                }
+            });
+        });
+    choice
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogChoice {
+    None,
+    Confirm,
+    Cancel,
+}
+
+enum DialogFooter {
+    Single(String),
+    ConfirmCancel {
+        confirm: String,
+        enabled: bool,
+        cancel: String,
+    },
+}
+
 /// Fixed-width, right-aligned label cell for the edit page grid: colons line up and the
 /// widest label starts at the content's left edge.
 fn edit_label(ui: &mut egui::Ui, text: &str, width: f32) {
@@ -46,18 +122,6 @@ fn edit_label(ui: &mut egui::Ui, text: &str, width: f32) {
             ui.label(egui::RichText::new(text).size(13.0).color(theme::TEXT));
         },
     );
-}
-
-fn hints_after_buttons(ui: &mut egui::Ui, hints: &[(String, bool)]) {
-    for (text, warn) in hints {
-        let rt = egui::RichText::new(text);
-        let rt = if *warn {
-            rt.color(theme::WARNING)
-        } else {
-            rt.weak()
-        };
-        ui.add(egui::Label::new(rt).truncate());
-    }
 }
 
 /// One candidate row in the mutex panel (hoisted to module level so the sorting pure function is directly testable).
@@ -320,10 +384,13 @@ impl ViqApp {
         })
         .fold(0.0_f32, f32::max)
         .ceil();
-        egui::Grid::new("cmd_edit_basic")
-            .num_columns(2)
-            .spacing([12.0, 8.0])
-            .show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.vertical(|ui| {
+                egui::Grid::new("cmd_edit_basic")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
                 if is_new {
                     edit_label(ui, &t(k::UI_LBL_NAME), label_w);
                     ui.horizontal(|ui| {
@@ -535,43 +602,12 @@ impl ViqApp {
                     self.mutex_button_ui(ui, cmd);
                 });
                 ui.end_row();
+                    });
             });
+        });
         ui.add_space(16.0);
         let loading = self.capture_job != CaptureJob::None;
         let busy = self.proto_busy();
-        let gen_this = matches!(
-            &self.proto_job,
-            Some(ProtoJob { kind: ProtoKind::Single(c), .. }) if c == cmd
-        );
-        let mut hints: Vec<(String, bool)> = Vec::new();
-        if self.ctx.is_some() {
-            hints.push((t(k::MSG_REC_SHARES_MIC), false));
-        }
-        if busy {
-            hints.push(if gen_this {
-                (t(k::MSG_TEMPLATE_BUILDING_SHORT), true)
-            } else {
-                (t(k::MSG_TEMPLATE_BUSY_OTHER), false)
-            });
-        } else if loading {
-            hints.push((t(k::MSG_ENGINE_LOADING_NO_BUILD), false));
-        }
-        if self.rec_mic.is_some() {
-            let elapsed = self
-                .rec_start_at
-                .map(|t| t.elapsed().as_secs_f32())
-                .unwrap_or(0.0);
-            hints.push((
-                crate::lang::tf(
-                    k::MSG_RECORDING_ELAPSED,
-                    &[
-                        ("{elapsed}", &format!("{elapsed:.1}")),
-                        ("{phrase}", &phrase),
-                    ],
-                ),
-                true,
-            ));
-        }
         // -- Recording actions; Save/Back sit at the right edge of this row --
         ui.horizontal(|ui| {
             if self.rec_mic.is_some() {
@@ -609,11 +645,6 @@ impl ViqApp {
                 }
             });
         });
-        if !hints.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                hints_after_buttons(ui, &hints);
-            });
-        }
         // -- Recording list (inline under the basic settings; bounded so the page keeps scrolling) --
         ui.add_space(6.0);
         let list_h = ((self.rec_list.len() as f32 + 1.0) * 34.0).clamp(68.0, 320.0);
@@ -1218,20 +1249,35 @@ impl ViqApp {
             let mut do_copy = false;
             let mut do_close_import = false;
             const TW: f32 = 420.0;
-            egui::Window::new(crate::tfmt!(k::UI_TTL_TEXT_EDIT, phrase))
+            let title = crate::tfmt!(k::UI_TTL_TEXT_EDIT, phrase);
+            egui::Window::new(&title)
+                .id(egui::Id::new("macro_text_win"))
+                .title_bar(false)
                 .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .default_size(egui::vec2(TW, 300.0))
                 .min_size(egui::vec2(TW, 240.0))
                 .max_size(egui::vec2(TW, 700.0))
                 .resizable([false, true])
                 .show(&ctx, |w| {
-                    w.label(t(k::UI_HINT_MACRO_TEXT_RULES));
+                    w.label(
+                        egui::RichText::new(&title)
+                            .size(14.0)
+                            .strong()
+                            .color(theme::MUTED),
+                    );
+                    w.add_space(8.0);
+                    w.label(
+                        egui::RichText::new(t(k::UI_HINT_MACRO_TEXT_RULES))
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    );
                     let text_h = 200.0;
                     w.add_sized(
                         egui::vec2(w.available_width(), text_h),
                         egui::TextEdit::multiline(&mut buf)
                             .background_color(theme::FIELD_BG)
-                                    .margin(egui::Margin::symmetric(8, 6)),
+                            .margin(egui::Margin::symmetric(8, 6)),
                     );
                     if !errs.is_empty() {
                         w.colored_label(
@@ -1254,15 +1300,16 @@ impl ViqApp {
                             );
                         }
                     }
-                    w.horizontal(|w| {
-                        if w.button(t(k::UI_BTN_SAVE)).clicked() {
+                    w.add_space(10.0);
+                    w.with_layout(egui::Layout::right_to_left(egui::Align::Center), |w| {
+                        if widgets::primary_button(w, t(k::UI_BTN_SAVE)).clicked() {
                             do_apply = true;
                         }
-                        if w.button(t(k::UI_BTN_COPY_TEXT)).clicked() {
-                            do_copy = true;
-                        }
-                        if w.button(t(k::UI_BTN_CANCEL)).clicked() {
+                        if widgets::secondary_button(w, t(k::UI_BTN_CANCEL)).clicked() {
                             do_close_import = true;
+                        }
+                        if widgets::secondary_button(w, t(k::UI_BTN_COPY_TEXT)).clicked() {
+                            do_copy = true;
                         }
                     });
                 });
@@ -1405,20 +1452,29 @@ impl ViqApp {
         let checked: std::collections::BTreeSet<String> = self.mutex_edit.iter().cloned().collect();
         let (col, desc) = self.mutex_sort.unwrap_or((MutexCol::Name, false));
         sort_mutex_rows(&mut rows, &checked, self.mutex_pin_checked, col, desc);
-        let mut open = true; // Window close button (egui::Window::open)
         let mut do_save = false;
         let mut do_close = false;
         // The command selected in the top dropdown: only recorded this frame, switched after the window closes (switching writes to disk and reloads buffers)
         let mut switch_to: Option<String> = None;
-        egui::Window::new(crate::tfmt!(k::UI_TTL_MUTEX, phrase))
+        let title = crate::tfmt!(k::UI_TTL_MUTEX, phrase);
+        egui::Window::new(&title)
             .id(egui::Id::new("mutex_win"))
-            .open(&mut open)
+            .title_bar(false)
             .collapsible(false)
-            .movable(true)
-            .resizable(true)
-            .default_size(egui::vec2(520.0, 460.0))
-            .min_size(egui::vec2(420.0, 280.0))
+            .movable(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_size(egui::vec2(520.0, 430.0))
+            .min_width(520.0)
+            .max_width(520.0)
             .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(&title)
+                        .size(14.0)
+                        .strong()
+                        .color(theme::MUTED),
+                );
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.label(t(k::UI_LBL_CMD));
                     let mut sel = cmd.clone();
@@ -1446,7 +1502,7 @@ impl ViqApp {
                 if rows.is_empty() {
                     ui.weak(t(k::UI_HINT_NO_OTHER_CMDS));
                 } else {
-                    let list_h = (ui.available_height() - MUTEX_FOOTER_H).max(120.0);
+                    let list_h = 280.0;
                     egui::ScrollArea::vertical()
                         .id_salt("mutex_rows_scroll")
                         .auto_shrink([false, false])
@@ -1503,16 +1559,18 @@ impl ViqApp {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if widgets::primary_button(ui, t(k::UI_BTN_SAVE_EXCLUSION)).clicked() {
-                        do_save = true;
-                    }
-                    if widgets::tertiary_button(ui, &t(k::UI_BTN_CLOSE)).clicked() {
-                        do_close = true;
-                    }
                     ui.weak(crate::lang::tf(
                         k::MSG_MUTEX_SELECTED,
                         &[("{n}", &self.mutex_edit.len().to_string())],
                     ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::primary_button(ui, t(k::UI_BTN_SAVE_EXCLUSION)).clicked() {
+                            do_save = true;
+                        }
+                        if widgets::secondary_button(ui, &t(k::UI_BTN_CLOSE)).clicked() {
+                            do_close = true;
+                        }
+                    });
                 });
             });
         if let Some(new_cmd) = switch_to {
@@ -1521,9 +1579,6 @@ impl ViqApp {
             self.apply_mutex_edit(&cmd);
         }
         if do_close {
-            open = false;
-        }
-        if !open {
             if self.mutex_dirty(&cmd) {
                 self.apply_mutex_edit(&cmd);
             }
@@ -1557,31 +1612,23 @@ impl ViqApp {
     pub(super) fn draw_modals(&mut self, ctx: &egui::Context) {
         // -- Full status text (the bar only shows a short hint) --
         if self.status_detail_open {
-            let status = self.status.clone();
-            let mut open = true;
-            let mut close = false;
-            egui::Window::new(t(k::UI_TTL_STATUS_DETAILS))
-                .id(egui::Id::new("status_detail_modal"))
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.set_max_width(460.0);
-                    ui.label(
-                        egui::RichText::new(status)
-                            .size(12.0)
-                            .color(theme::TEXT),
-                    );
-                    ui.add_space(8.0);
-                    if widgets::tertiary_button(ui, &t(k::UI_BTN_CLOSE)).clicked() {
-                        close = true;
-                    }
-                });
-            if close {
-                open = false;
-            }
-            if !open {
+            let status = self
+                .status_alert
+                .clone()
+                .unwrap_or_else(|| self.status.clone());
+            let title = t(k::UI_TTL_STATUS_DETAILS);
+            let choice = dialog_shell(
+                ctx,
+                "status_detail_modal",
+                &title,
+                460.0,
+                DialogFooter::Single(t(k::UI_BTN_CLOSE)),
+                |ui| {
+                    ui.label(egui::RichText::new(status).size(13.0).color(theme::TEXT));
+                    false
+                },
+            );
+            if choice == DialogChoice::Cancel {
                 self.status_detail_open = false;
             }
         }
@@ -1601,65 +1648,73 @@ impl ViqApp {
                     (t(k::UI_CHK_NOISE_MODEL), t(k::MSG_CONFIRM_NOISE_MODEL))
                 }
             };
-            let mut exec = false;
-            egui::Window::new(title)
-                .id(egui::Id::new("confirm_modal"))
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(body);
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if widgets::secondary_button(ui, t(k::UI_BTN_CONFIRM)).clicked() {
-                            exec = true;
-                        }
-                        if widgets::secondary_button(ui, t(k::UI_BTN_CANCEL)).clicked() {
-                            self.confirm = None;
-                        }
-                    });
-                });
-            if exec {
-                self.exec_confirm(conf);
-                self.confirm = None;
+            let choice = dialog_shell(
+                ctx,
+                "confirm_modal",
+                &title,
+                400.0,
+                DialogFooter::ConfirmCancel {
+                    confirm: t(k::UI_BTN_CONFIRM),
+                    enabled: true,
+                    cancel: t(k::UI_BTN_CANCEL),
+                },
+                |ui| {
+                    ui.label(egui::RichText::new(body).size(13.0).color(theme::TEXT));
+                    false
+                },
+            );
+            match choice {
+                DialogChoice::Confirm => {
+                    self.exec_confirm(conf);
+                    self.confirm = None;
+                }
+                DialogChoice::Cancel => self.confirm = None,
+                DialogChoice::None => {}
             }
         }
         if self.group_new_open {
-            let mut apply = false;
-            egui::Window::new(t(k::UI_BTN_NEW_GROUP))
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
+            let title = t(k::UI_BTN_NEW_GROUP);
+            let mut enter = false;
+            let choice = dialog_shell(
+                ctx,
+                "new_group_modal",
+                &title,
+                380.0,
+                DialogFooter::ConfirmCancel {
+                    confirm: t(k::UI_BTN_OK),
+                    enabled: true,
+                    cancel: t(k::UI_BTN_CANCEL),
+                },
+                |ui| {
                     ui.horizontal(|ui| {
                         ui.label(t(k::UI_LBL_GROUP_NAME));
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.new_group_name)
+                                .desired_width(220.0)
                                 .background_color(theme::FIELD_BG)
-                                    .margin(egui::Margin::symmetric(8, 6)),
+                                .margin(egui::Margin::symmetric(8, 6)),
                         );
                         if resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            apply = true;
+                            enter = true;
                         }
                     });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if widgets::secondary_button(ui, t(k::UI_BTN_OK)).clicked() {
-                            apply = true;
-                        }
-                        if widgets::secondary_button(ui, t(k::UI_BTN_CANCEL)).clicked() {
-                            self.group_new_open = false;
-                            self.new_group_name.clear();
-                        }
-                    });
-                });
-            if apply {
-                let name = self.new_group_name.trim().to_string();
-                if !name.is_empty() {
-                    self.save_new_group(&name);
+                    enter
+                },
+            );
+            match choice {
+                DialogChoice::Confirm => {
+                    let name = self.new_group_name.trim().to_string();
+                    if !name.is_empty() {
+                        self.save_new_group(&name);
+                    }
+                    self.group_new_open = false;
+                    self.new_group_name.clear();
                 }
-                self.group_new_open = false;
-                self.new_group_name.clear();
+                DialogChoice::Cancel => {
+                    self.group_new_open = false;
+                    self.new_group_name.clear();
+                }
+                DialogChoice::None => {}
             }
         }
         // -- Rename dialog --
@@ -1668,70 +1723,72 @@ impl ViqApp {
                 Rename::Group(_) => t(k::UI_TTL_RENAME_GROUP),
                 Rename::CommandPhrase(_) => t(k::UI_BTN_RENAME_CMD),
             };
-            let mut apply = false;
-            egui::Window::new(title)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
+            let mut enter = false;
+            let choice = dialog_shell(
+                ctx,
+                "rename_modal",
+                &title,
+                380.0,
+                DialogFooter::ConfirmCancel {
+                    confirm: t(k::UI_BTN_OK),
+                    enabled: true,
+                    cancel: t(k::UI_BTN_CANCEL),
+                },
+                |ui| {
                     ui.horizontal(|ui| {
                         ui.label(t(k::UI_LBL_NEW_NAME));
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.rename_buf)
+                                .desired_width(220.0)
                                 .background_color(theme::FIELD_BG)
-                                    .margin(egui::Margin::symmetric(8, 6)),
+                                .margin(egui::Margin::symmetric(8, 6)),
                         );
                         if resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            apply = true;
+                            enter = true;
                         }
                     });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if widgets::secondary_button(ui, t(k::UI_BTN_OK)).clicked() {
-                            apply = true;
-                        }
-                        if widgets::secondary_button(ui, t(k::UI_BTN_CANCEL)).clicked() {
-                            self.rename = None;
-                        }
-                    });
-                });
-            if apply {
-                let new = self.rename_buf.trim().to_string();
-                match ren {
-                    Rename::Group(old) => self.rename_group(&old, &new),
-                    Rename::CommandPhrase(cmd) => {
-                        if !new.is_empty() {
-                            self.set_cmd_field(
-                                &cmd,
-                                "phrase",
-                                serde_json::Value::String(new.clone()),
-                            );
-                            self.persist_cfg();
-                            self.status = crate::tfmt!(k::MSG_CMD_DISPLAY_RENAMED, cmd, new);
-                            self.log(&crate::tfmt!(k::MSG_CMD_RENAME_LOG, cmd, new));
+                    enter
+                },
+            );
+            match choice {
+                DialogChoice::Confirm => {
+                    let new = self.rename_buf.trim().to_string();
+                    match ren {
+                        Rename::Group(old) => self.rename_group(&old, &new),
+                        Rename::CommandPhrase(cmd) => {
+                            if !new.is_empty() {
+                                self.set_cmd_field(
+                                    &cmd,
+                                    "phrase",
+                                    serde_json::Value::String(new.clone()),
+                                );
+                                self.persist_cfg();
+                                self.status = crate::tfmt!(k::MSG_CMD_DISPLAY_RENAMED, cmd, new);
+                                self.log(&crate::tfmt!(k::MSG_CMD_RENAME_LOG, cmd, new));
+                            }
                         }
                     }
+                    self.rename = None;
                 }
-                self.rename = None;
+                DialogChoice::Cancel => self.rename = None,
+                DialogChoice::None => {}
             }
         }
         // -- Start-up fatal error box (v2-only: refusing to start when construction fails; the real reason is shown in the box) --
         if let Some(err) = self.fatal_error.clone() {
-            let mut ack = false;
-            egui::Window::new(t(k::UI_TTL_STARTUP_FAILED))
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.colored_label(theme::DANGER, egui::RichText::new(&err));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if widgets::secondary_button(ui, t(k::UI_BTN_GOT_IT)).clicked() {
-                            ack = true;
-                        }
-                    });
-                });
-            if ack {
+            let title = t(k::UI_TTL_STARTUP_FAILED);
+            let choice = dialog_shell(
+                ctx,
+                "fatal_modal",
+                &title,
+                420.0,
+                DialogFooter::Single(t(k::UI_BTN_GOT_IT)),
+                |ui| {
+                    ui.colored_label(theme::DANGER, egui::RichText::new(&err).size(13.0));
+                    false
+                },
+            );
+            if choice == DialogChoice::Cancel {
                 self.fatal_error = None;
             }
         }

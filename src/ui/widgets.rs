@@ -399,6 +399,63 @@ pub fn primary_button_enabled(
     primary_button_sized(ui, text, 0.0, 28.0, enabled)
 }
 
+/// Hand-painted button so the label stays centred regardless of the surrounding
+/// layout (egui::Button inherits the parent layout's text alignment, which made
+/// buttons in right-to-left rows look off-centre).
+#[allow(clippy::too_many_arguments)]
+fn paint_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    width: f32,
+    height: f32,
+    enabled: bool,
+    bg: egui::Color32,
+    hover: egui::Color32,
+    pressed: egui::Color32,
+    fg: egui::Color32,
+    disabled_bg: egui::Color32,
+    disabled_fg: egui::Color32,
+) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let text_w = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), fg).size().x);
+    let w = if width > 0.0 {
+        width
+    } else {
+        (text_w + 20.0).ceil()
+    };
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(w, height), sense);
+    if enabled {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let fill = if !enabled {
+        disabled_bg
+    } else if resp.is_pointer_button_down_on() {
+        pressed
+    } else if resp.hovered() {
+        hover
+    } else {
+        bg
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(theme::RADIUS), fill);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        if enabled { fg } else { disabled_fg },
+    );
+    if enabled && resp.clicked() {
+        resp.mark_changed();
+    }
+    resp
+}
+
 pub fn primary_button_sized(
     ui: &mut egui::Ui,
     text: impl AsRef<str>,
@@ -406,32 +463,19 @@ pub fn primary_button_sized(
     height: f32,
     enabled: bool,
 ) -> egui::Response {
-    ui.scope(|ui| {
-        let widgets = &mut ui.visuals_mut().widgets;
-        widgets.inactive.bg_fill = theme::accent();
-        widgets.inactive.weak_bg_fill = theme::accent();
-        widgets.inactive.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-        widgets.hovered.bg_fill = theme::accent_dark1();
-        widgets.hovered.weak_bg_fill = theme::accent_dark1();
-        widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-        widgets.hovered.bg_stroke = egui::Stroke::NONE;
-        widgets.active.bg_fill = theme::accent_dark2();
-        widgets.active.weak_bg_fill = theme::accent_dark2();
-        widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-        widgets.active.bg_stroke = egui::Stroke::NONE;
-        widgets.noninteractive.bg_fill = theme::CONTROL_BORDER;
-        widgets.noninteractive.weak_bg_fill = theme::CONTROL_BORDER;
-        widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, theme::MUTED);
-
-        ui.add_enabled(
-            enabled,
-            egui::Button::new(egui::RichText::new(text.as_ref()).size(13.0))
-                .stroke(egui::Stroke::NONE)
-                .corner_radius(theme::RADIUS)
-                .min_size(egui::vec2(width, height)),
-        )
-    })
-    .inner
+    paint_button(
+        ui,
+        text.as_ref(),
+        width,
+        height,
+        enabled,
+        theme::accent(),
+        theme::accent_dark1(),
+        theme::accent_dark2(),
+        egui::Color32::WHITE,
+        theme::CONTROL_BORDER,
+        theme::MUTED,
+    )
 }
 
 pub fn secondary_button(ui: &mut egui::Ui, text: impl AsRef<str>) -> egui::Response {
@@ -453,85 +497,33 @@ pub fn secondary_button_sized(
     height: f32,
     enabled: bool,
 ) -> egui::Response {
-    ui.scope(|ui| {
-        for_each_widget_state(ui, |w| {
-            w.bg_fill = theme::SECONDARY_BG;
-            w.weak_bg_fill = theme::SECONDARY_BG;
-            w.bg_stroke = egui::Stroke::NONE;
-            w.fg_stroke = egui::Stroke::new(1.0, theme::TEXT);
-        });
-        ui.visuals_mut().widgets.hovered.bg_fill = theme::SECONDARY_HOVER;
-        ui.visuals_mut().widgets.hovered.weak_bg_fill = theme::SECONDARY_HOVER;
-        ui.visuals_mut().widgets.active.bg_fill = theme::SECONDARY_PRESSED;
-        ui.visuals_mut().widgets.active.weak_bg_fill = theme::SECONDARY_PRESSED;
-        ui.visuals_mut().widgets.noninteractive.bg_fill = theme::BG;
-        ui.visuals_mut().widgets.noninteractive.weak_bg_fill = theme::BG;
-        ui.visuals_mut().widgets.noninteractive.fg_stroke =
-            egui::Stroke::new(1.0, theme::MUTED);
-        ui.add_enabled(
-            enabled,
-            egui::Button::new(egui::RichText::new(text.as_ref()).size(13.0))
-                .corner_radius(theme::RADIUS)
-                .min_size(egui::vec2(width, height)),
-        )
-    })
-    .inner
-}
-
-pub fn tertiary_button(ui: &mut egui::Ui, text: impl AsRef<str>) -> egui::Response {
-    ui.scope(|ui| {
-        for_each_widget_state(ui, |w| {
-            w.bg_fill = egui::Color32::TRANSPARENT;
-            w.weak_bg_fill = egui::Color32::TRANSPARENT;
-            w.bg_stroke = egui::Stroke::NONE;
-            w.fg_stroke = egui::Stroke::new(1.0, theme::TEXT);
-        });
-        ui.visuals_mut().widgets.hovered.bg_fill = theme::HOVER;
-        ui.visuals_mut().widgets.active.bg_fill = theme::SELECTED;
-        ui.visuals_mut().widgets.noninteractive.fg_stroke =
-            egui::Stroke::new(1.0, theme::MUTED);
-        ui.add(
-            egui::Button::new(egui::RichText::new(text.as_ref()).size(13.0))
-                .corner_radius(theme::RADIUS)
-                .min_size(egui::vec2(0.0, 28.0)),
-        )
-    })
-    .inner
+    paint_button(
+        ui,
+        text.as_ref(),
+        width,
+        height,
+        enabled,
+        theme::SECONDARY_BG,
+        theme::SECONDARY_HOVER,
+        theme::SECONDARY_PRESSED,
+        theme::TEXT,
+        theme::BG,
+        theme::MUTED,
+    )
 }
 
 pub fn destructive_button(ui: &mut egui::Ui, text: impl AsRef<str>) -> egui::Response {
-    ui.scope(|ui| {
-        for_each_widget_state(ui, |w| {
-            w.bg_fill = egui::Color32::TRANSPARENT;
-            w.weak_bg_fill = egui::Color32::TRANSPARENT;
-            w.bg_stroke = egui::Stroke::NONE;
-            w.fg_stroke = egui::Stroke::new(1.0, theme::DANGER);
-        });
-        ui.visuals_mut().widgets.hovered.bg_fill = theme::DANGER_SOFT;
-        ui.visuals_mut().widgets.active.bg_fill = theme::DANGER_SOFT;
-        ui.visuals_mut().widgets.noninteractive.fg_stroke =
-            egui::Stroke::new(1.0, theme::MUTED);
-        ui.add(
-            egui::Button::new(egui::RichText::new(text.as_ref()).size(13.0))
-                .corner_radius(theme::RADIUS)
-                .min_size(egui::vec2(0.0, 28.0)),
-        )
-    })
-    .inner
-}
-
-fn for_each_widget_state(
-    ui: &mut egui::Ui,
-    f: impl Fn(&mut egui::style::WidgetVisuals),
-) {
-    let widgets = &mut ui.visuals_mut().widgets;
-    for w in [
-        &mut widgets.noninteractive,
-        &mut widgets.inactive,
-        &mut widgets.hovered,
-        &mut widgets.active,
-        &mut widgets.open,
-    ] {
-        f(w);
-    }
+    paint_button(
+        ui,
+        text.as_ref(),
+        0.0,
+        28.0,
+        true,
+        egui::Color32::TRANSPARENT,
+        theme::DANGER_SOFT,
+        theme::DANGER_SOFT,
+        theme::DANGER,
+        egui::Color32::TRANSPARENT,
+        theme::MUTED,
+    )
 }

@@ -136,12 +136,8 @@ pub mod k {
     pub const MSG_ENGINE_LOADING_BG: &str = "msg_engine_loading_bg";
     /// Engine loading — please wait before rebuilding the voice template
     pub const MSG_ENGINE_LOADING_BUILD: &str = "msg_engine_loading_build";
-    /// Engine loading — template build unavailable
-    pub const MSG_ENGINE_LOADING_NO_BUILD: &str = "msg_engine_loading_no_build";
     /// {msg} — engine reloaded
     pub const MSG_ENGINE_RELOADED: &str = "msg_engine_reloaded";
-    /// (engine loading/warming up — voice template build unavailable)
-    pub const MSG_ENGINE_WARMING_NO_BUILD: &str = "msg_engine_warming_no_build";
     /// Engine warming up — please wait before rebuilding the voice template
     pub const MSG_ENGINE_WARMING_WAIT: &str = "msg_engine_warming_wait";
     /// Activation gate = {v} dB
@@ -226,16 +222,12 @@ pub mod k {
     pub const MSG_REC_DELETED_LOG: &str = "msg_rec_deleted_log";
     /// Recording finished: {file} ({sec}s)
     pub const MSG_REC_DONE: &str = "msg_rec_done";
-    /// Recognition running; recording shares the mic
-    pub const MSG_REC_SHARES_MIC: &str = "msg_rec_shares_mic";
     /// Recognition started
     pub const MSG_RECOGNITION_STARTED: &str = "msg_recognition_started";
     /// Recognition stopped
     pub const MSG_RECOGNITION_STOPPED: &str = "msg_recognition_stopped";
     /// Recognition stopped (recording saved)
     pub const MSG_RECOGNITION_STOPPED_SAVED: &str = "msg_recognition_stopped_saved";
-    /// ● Recording… {elapsed}s — say "{phrase}"
-    pub const MSG_RECORDING_ELAPSED: &str = "msg_recording_elapsed";
     /// Recording "{cmd}"… (say the word once)
     pub const MSG_RECORDING_IN_PROGRESS: &str = "msg_recording_in_progress";
     /// Re-entry policy set to {mode}
@@ -274,14 +266,10 @@ pub mod k {
     pub const MSG_TEMPLATE_BUILDING: &str = "msg_template_building";
     /// Building all voice templates in background ({n_cmds} commands, {n_recs} recordings, encoding)…
     pub const MSG_TEMPLATE_BUILDING_ALL: &str = "msg_template_building_all";
-    /// Generating voice template…
-    pub const MSG_TEMPLATE_BUILDING_SHORT: &str = "msg_template_building_short";
     /// Voice template building — please wait before starting recognition
     pub const MSG_TEMPLATE_BUILDING_WAIT_START: &str = "msg_template_building_wait_start";
     /// A voice template build is already running — please wait for it
     pub const MSG_TEMPLATE_BUSY: &str = "msg_template_busy";
-    /// Another template build is running
-    pub const MSG_TEMPLATE_BUSY_OTHER: &str = "msg_template_busy_other";
     /// {msg}; new voice template will be reloaded automatically once the engine finishes…
     pub const MSG_TEMPLATE_RELOAD_PENDING: &str = "msg_template_reload_pending";
     /// Voice template update
@@ -300,7 +288,7 @@ pub mod k {
     pub const MSG_UPDATE_LATEST: &str = "msg_update_latest";
     /// Voice toggle changed
     pub const MSG_VOICE_TOGGLE_CHANGED: &str = "msg_voice_toggle_changed";
-    /// ⚠ Chinese font not found on this system; UI text may show as boxes — contact the developer for a build with bundled fonts.
+    /// ⚠ No usable Chinese font found; UI text may show as boxes
     pub const MSG_WARN_FONT_MISSING: &str = "msg_warn_font_missing";
     /// ⚠ No command enabled yet — recognition will produce no output. Add a command on the Commands tab and build its voice template.
     pub const MSG_WARN_NO_ENABLED: &str = "msg_warn_no_enabled";
@@ -562,8 +550,6 @@ pub mod k {
     pub const UI_LBL_REFRACTORY: &str = "ui_lbl_refractory";
     /// Responsiveness
     pub const UI_LBL_RESPONSIVENESS: &str = "ui_lbl_responsiveness";
-    /// 🗣 Speaking
-    pub const UI_LBL_SPEAKING: &str = "ui_lbl_speaking";
     /// Loading
     pub const UI_LBL_STATE_LOADING: &str = "ui_lbl_state_loading";
     /// Not running

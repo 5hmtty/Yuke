@@ -8,7 +8,7 @@ use std::sync::{OnceLock, RwLock};
 
 pub const BG: egui::Color32 = egui::Color32::from_rgb(247, 248, 249);
 pub const SIDEBAR_BG: egui::Color32 = egui::Color32::from_rgb(250, 250, 250);
-pub const STATUS_BG: egui::Color32 = egui::Color32::from_rgb(250, 250, 250);
+pub const STATUS_BG: egui::Color32 = egui::Color32::from_rgb(244, 245, 246);
 pub const SURFACE: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
 pub const TEXT: egui::Color32 = egui::Color32::from_rgb(38, 38, 38);
 pub const MUTED: egui::Color32 = egui::Color32::from_rgb(115, 115, 115);

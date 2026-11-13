@@ -114,11 +114,14 @@ impl ViqApp {
                 ui.add_space(2.0);
                 if collapsed {
                     ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new(t(k::UI_APP_NAME))
-                                .size(16.0)
-                                .strong()
-                                .color(theme::TEXT),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(t(k::UI_APP_NAME))
+                                    .size(14.0)
+                                    .strong()
+                                    .color(theme::TEXT),
+                            )
+                            .truncate(),
                         );
                         ui.add_space(8.0);
                         if widgets::collapse_button(ui, true).clicked() {
@@ -193,8 +196,71 @@ impl ViqApp {
             });
     }
 
+    /// Persistent problems belong in the status bar, not in the page body (inline
+    /// banners push the layout around and break the visual rhythm).
+    fn current_alert(&self) -> Option<(String, egui::Color32)> {
+        use std::sync::atomic::Ordering;
+        if crate::ui::FONT_MISSING.load(Ordering::Relaxed) {
+            return Some((t(k::MSG_WARN_FONT_MISSING), theme::DANGER));
+        }
+        if let Some(c) = &self.ctx {
+            let silent = c
+                .proc
+                .lock()
+                .ok()
+                .and_then(|p| p.frames_since_audible())
+                .unwrap_or(0);
+            if silent > 600 {
+                return Some((t(k::MSG_WARN_NO_MIC), theme::DANGER));
+            }
+        }
+        let enabled_n = self
+            .cfg
+            .get("commands")
+            .and_then(|v| v.as_object())
+            .map(|o| {
+                o.values()
+                    .filter(|c| c.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false))
+                    .count()
+            })
+            .unwrap_or(0);
+        if enabled_n == 0 {
+            return Some((t(k::UI_HINT_NO_ENABLED_CMDS), theme::WARNING));
+        }
+        if self.tab == Tab::Pron {
+            if let Some(cmd) = &self.pron_open {
+                if self.rec_counts.get(cmd).copied().unwrap_or(0) == 0 {
+                    return Some((t(k::UI_HINT_NO_RECS), theme::WARNING));
+                }
+            }
+        }
+        if let Some(name) = &self.active_group {
+            if self.group_dirty() == Some(true) {
+                return Some((
+                    crate::tfmt!(k::UI_LBL_ACTIVE_GROUP_UNSAVED, name),
+                    theme::WARNING,
+                ));
+            }
+        }
+        None
+    }
+
     pub(super) fn draw_status_bar(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
+        // Soft shadow under the top edge so the status bar reads as a separate
+        // surface instead of one more white strip.
+        let shade = egui::Color32::from_black_alpha(10);
+        let clear = egui::Color32::TRANSPARENT;
+        let top = rect.top();
+        let bottom = (top + 6.0).min(rect.bottom());
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(egui::pos2(rect.left(), top), shade);
+        mesh.colored_vertex(egui::pos2(rect.right(), top), shade);
+        mesh.colored_vertex(egui::pos2(rect.left(), bottom), clear);
+        mesh.colored_vertex(egui::pos2(rect.right(), bottom), clear);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(2, 1, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
         ui.painter().hline(
             rect.x_range(),
             rect.top(),
@@ -207,15 +273,15 @@ impl ViqApp {
                     .color(theme::MUTED),
             );
             ui.add_space(10.0);
-            let missing_recs = self.tab == Tab::Pron
-                && self
-                    .pron_open
-                    .as_ref()
-                    .is_some_and(|cmd| self.rec_counts.get(cmd).copied().unwrap_or(0) == 0);
-            let full = self.status.clone();
+            let alert = self.current_alert();
+            self.status_alert = alert.as_ref().map(|(m, _)| m.clone());
+            let (full, color) = match &alert {
+                Some((message, color)) => (message.clone(), *color),
+                None => (self.status.clone(), theme::MUTED),
+            };
             let long = full.chars().count() > 42;
-            let text = if missing_recs {
-                t(k::UI_HINT_NO_RECS)
+            let text = if alert.is_some() {
+                full.clone()
             } else if full.is_empty() {
                 t(k::UI_HINT_APP_TAGLINE)
             } else if long {
@@ -227,12 +293,7 @@ impl ViqApp {
             let text_w = (ui.available_width() - reserve).max(80.0);
             ui.add_sized(
                 egui::vec2(text_w, 16.0),
-                egui::Label::new(
-                    egui::RichText::new(&text)
-                        .size(12.0)
-                        .color(theme::MUTED),
-                )
-                .truncate(),
+                egui::Label::new(egui::RichText::new(&text).size(12.0).color(color)).truncate(),
             )
             .on_hover_text(&full);
             if long && widgets::text_link(ui, &t(k::UI_BTN_DETAILS)).clicked() {
@@ -280,12 +341,10 @@ impl ViqApp {
                         p.is_speaking(),
                         p.keypress_count(),
                         p.rejected_nuclei(),
-                        p.frames_since_audible().unwrap_or(0),
                     )
                 });
             }
-            let (vol, speaking, count, rejected, silent_frames) =
-                snap.unwrap_or((0.0, false, 0, 0, 0i64));
+            let (vol, _speaking, count, rejected) = snap.unwrap_or((0.0, false, 0, 0));
             let enabled_n = self
                 .cfg
                 .get("commands")
@@ -305,40 +364,49 @@ impl ViqApp {
                 ],
             );
 
+            let (state_color, state_label) = if loading {
+                (theme::MUTED, t(k::UI_LBL_STATE_LOADING))
+            } else if !running {
+                (theme::MUTED, t(k::UI_LBL_STATE_NOT_RUNNING))
+            } else if paused {
+                (theme::WARNING, t(k::UI_LBL_STATE_PAUSED))
+            } else {
+                (theme::SUCCESS, t(k::UI_LBL_STATE_RECOGNIZING))
+            };
             ui.horizontal(|ui| {
-                let (color, state) = if loading {
-                    (theme::MUTED, t(k::UI_LBL_STATE_LOADING))
-                } else if !running {
-                    (theme::MUTED, t(k::UI_LBL_STATE_NOT_RUNNING))
-                } else if paused {
-                    (theme::WARNING, t(k::UI_LBL_STATE_PAUSED))
-                } else {
-                    (theme::SUCCESS, t(k::UI_LBL_STATE_RECOGNIZING))
-                };
-                widgets::status_dot(ui, color);
-                ui.label(
-                    egui::RichText::new(state)
-                        .size(16.0)
-                        .strong()
-                        .color(theme::TEXT),
+                let btn_w = 168.0;
+                let left_w = (ui.available_width() - btn_w - 12.0).max(140.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 40.0),
+                    egui::Layout::bottom_up(egui::Align::LEFT),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(&summary)
+                                .size(12.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.horizontal(|ui| {
+                            widgets::status_dot(ui, state_color);
+                            ui.label(
+                                egui::RichText::new(state_label)
+                                    .size(16.0)
+                                    .strong()
+                                    .color(theme::TEXT),
+                            );
+                        });
+                    },
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::BOTTOM), |ui| {
                     let btn = if running {
                         t(k::UI_BTN_STOP_RECOGNITION)
                     } else {
                         t(k::UI_BTN_START_RECOGNITION)
                     };
-                    if widgets::primary_button_sized(ui, &btn, 128.0, 28.0, !loading).clicked() {
+                    if widgets::primary_button_sized(ui, &btn, btn_w, 36.0, !loading).clicked() {
                         self.toggle_capture();
                     }
                 });
             });
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new(&summary)
-                    .size(12.0)
-                    .color(theme::MUTED),
-            );
 
             ui.add_space(10.0);
 
@@ -349,7 +417,7 @@ impl ViqApp {
                         .color(theme::MUTED),
                 );
                 let frac = (vol / 0.02).clamp(0.0, 1.0);
-                let bar_w = (ui.available_width() - 130.0).clamp(80.0, 640.0);
+                let bar_w = (ui.available_width() - 70.0).max(80.0);
                 let (rect, _) = ui.allocate_exact_size(
                     egui::vec2(bar_w, 6.0),
                     egui::Sense::hover(),
@@ -366,28 +434,15 @@ impl ViqApp {
                         theme::TEXT,
                     );
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(if speaking {
-                            t(k::UI_LBL_SPEAKING)
-                        } else {
-                            t(k::UI_LBL_MUTED)
-                        })
-                        .size(12.0)
-                        .color(theme::MUTED),
-                    );
-                    if vol > 0.001 {
-                        ui.label(
-                            egui::RichText::new(format!("{vol:.3}"))
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                    }
-                });
+                // Directly after the meter (not pushed to the far right): the live value
+                // while audible, the muted label when silent.
+                let text = if vol > 0.001 {
+                    format!("{vol:.3}")
+                } else {
+                    t(k::UI_LBL_MUTED)
+                };
+                ui.label(egui::RichText::new(text).size(12.0).color(theme::MUTED));
             });
-            if self.ctx.is_some() && silent_frames > 600 {
-                ui.colored_label(theme::DANGER, t(k::MSG_WARN_NO_MIC));
-            }
 
             ui.add_space(10.0);
 
@@ -458,12 +513,6 @@ impl ViqApp {
                         .size(11.0)
                         .color(theme::MUTED),
                 );
-                if crate::ui::FONT_MISSING.load(std::sync::atomic::Ordering::Relaxed) {
-                    ui.colored_label(theme::DANGER, t(k::MSG_WARN_FONT_MISSING));
-                }
-                if enabled_n == 0 {
-                    ui.colored_label(theme::WARNING, t(k::UI_HINT_NO_ENABLED_CMDS));
-                }
             });
         });
     }
@@ -571,21 +620,15 @@ impl ViqApp {
         );
 
         // -- Group area (pinned; simplified interaction: a checkbox applies and saves immediately, a dropdown applies on selection) --
-        // Active group status line
-        match (&self.active_group, self.group_dirty()) {
-            (Some(name), Some(true)) => {
-                ui.colored_label(
-                    theme::WARNING,
-                    crate::tfmt!(k::UI_LBL_ACTIVE_GROUP_UNSAVED, name),
-                );
-            }
-            (Some(name), _) => {
+        // Active group status line; an unsaved-group warning is raised in the status bar instead.
+        match &self.active_group {
+            Some(name) => {
                 ui.colored_label(
                     theme::SUCCESS,
                     crate::tfmt!(k::UI_LBL_ACTIVE_GROUP, name),
                 );
             }
-            (None, _) => {
+            None => {
                 ui.weak(t(k::UI_LBL_ACTIVE_GROUP_NONE));
             }
         }
@@ -657,13 +700,6 @@ impl ViqApp {
                 actions.push(Action::AddCommand);
             }
             let busy = self.proto_busy() || self.capture_job != CaptureJob::None || self.warming;
-            let gen_full = matches!(
-                &self.proto_job,
-                Some(ProtoJob {
-                    kind: ProtoKind::Full,
-                    ..
-                })
-            );
             let n_cmds = self.rec_counts.len();
             let n_recs: usize = self.rec_counts.values().sum();
             let resp = widgets::secondary_button_enabled(ui, t(k::UI_BTN_REBUILD_ALL), !busy);
@@ -676,11 +712,6 @@ impl ViqApp {
                 } else {
                     actions.push(Action::GenProtoFull);
                 }
-            }
-            if gen_full || self.proto_busy() {
-                ui.colored_label(theme::WARNING, t(k::MSG_TEMPLATE_BUILDING_SHORT));
-            } else if self.capture_job != CaptureJob::None || self.warming {
-                ui.weak(t(k::MSG_ENGINE_WARMING_NO_BUILD));
             }
         });
         ui.add_space(6.0);

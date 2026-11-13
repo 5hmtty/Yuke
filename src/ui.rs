@@ -586,14 +586,7 @@ fn engine_input_fingerprint_of(model_dir: &str, voice_toggle_cmd: &str) -> u64 {
     h.finish()
 }
 
-enum ProtoKind {
-    /// Single-command update: re-encode only that command's recordings and replace only its entry in embed_proto_v2.json
-    Single(String),
-    Full,
-}
-
 struct ProtoJob {
-    kind: ProtoKind,
     rx: std::sync::mpsc::Receiver<anyhow::Result<String>>,
 }
 
@@ -655,6 +648,8 @@ pub struct ViqApp {
     logged_debug: usize,
     logged_energy: usize,
     status: String,
+    /// Persistent warning currently shown in the status bar (details dialog reads it).
+    status_alert: Option<String>,
     log_file: Option<std::fs::File>,
 
     // Command configuration (commands.json edit buffer; changes are written immediately and rebuild the pipeline)
@@ -837,6 +832,7 @@ impl ViqApp {
             logged_debug: 0,
             logged_energy: 0,
             status: String::new(),
+            status_alert: None,
             log_file: None,
             cfg,
             cfg_path,
@@ -1396,10 +1392,7 @@ impl ViqApp {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        self.proto_job = Some(ProtoJob {
-            kind: ProtoKind::Single(cmd.to_string()),
-            rx,
-        });
+        self.proto_job = Some(ProtoJob { rx });
         let model_dir = self.model_dir.clone();
         let owned = cmd.to_string();
         let msg = crate::tfmt!(k::MSG_TEMPLATE_UPDATED, owned, n);
@@ -1446,10 +1439,7 @@ impl ViqApp {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        self.proto_job = Some(ProtoJob {
-            kind: ProtoKind::Full,
-            rx,
-        });
+        self.proto_job = Some(ProtoJob { rx });
         let model_dir = self.model_dir.clone();
         let msg = crate::tfmt!(k::MSG_TEMPLATE_UPDATED_ALL, n_cmds, n_recs);
         let gate = self.current_gate(); // Drift pinning and auto mode: the template gate uses the gate in force (including a handed-over one)
@@ -3461,10 +3451,7 @@ mod tests {
             "pronunciation templates updated (__probe__, 2 recordings)".into(),
         ))
         .unwrap();
-        app.proto_job = Some(ProtoJob {
-            kind: ProtoKind::Single("__probe__".into()),
-            rx,
-        });
+        app.proto_job = Some(ProtoJob { rx });
         app.poll_proto_job();
         assert!(
             app.proto_job.is_none(),
@@ -3483,10 +3470,7 @@ mod tests {
         // 2) Failure -> error message, no engine operation
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Err(anyhow::anyhow!("encoding failed"))).unwrap();
-        app.proto_job = Some(ProtoJob {
-            kind: ProtoKind::Full,
-            rx,
-        });
+        app.proto_job = Some(ProtoJob { rx });
         app.poll_proto_job();
         assert!(app.proto_job.is_none());
         assert!(
@@ -4272,6 +4256,36 @@ mod tests {
             "cmd3 has nothing checked; no mutex should appear out of nowhere"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rename_dialog_auto_sizes_to_content() {
+        let dir = "PROBE_TEST_DIR_DIALOG_SIZE";
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let mut app = ViqApp::new(dir);
+        app.stop_hotkey_thread();
+        app.hotkey_manager = None;
+        app.rename = Some(Rename::CommandPhrase("cmd1".into()));
+        app.rename_buf = "cmd1".into();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+        for _ in 0..3 {
+            let frame = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(frame, |ctx| app.draw_modals(ctx));
+        }
+        let rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("rename_modal")))
+            .expect("rename dialog area");
+        assert!(
+            rect.height() < 260.0,
+            "rename dialog must auto-size to its content, got height {}",
+            rect.height()
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
