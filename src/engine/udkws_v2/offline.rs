@@ -19,7 +19,7 @@ impl Engine {
             "not enough rows8/samples (n={n})"
         );
         anyhow::ensure!(
-            nuc.templates.cents.len() == cmds.len(),
+            nuc.templates.per_cmd.len() == cmds.len(),
             "centroid count does not match the command count"
         );
         // Activity fraction per group (an 80 ms group = mean of 8 ten-millisecond activity frames)
@@ -37,10 +37,10 @@ impl Engine {
             })
             .collect();
         // Per-command curves plus floors (floor_track_init: first segment −Δ plus silence decay)
-        let mut curves: Vec<Vec<f64>> = Vec::with_capacity(nuc.templates.cents.len());
-        let mut floors: Vec<Vec<f64>> = Vec::with_capacity(nuc.templates.cents.len());
-        for cent in nuc.templates.cents.iter() {
-            let curve = plateau_curve(&nuc.st8.cs, &act_row, w, nuc.p.gate_frac, cent);
+        let mut curves: Vec<Vec<f64>> = Vec::with_capacity(nuc.templates.per_cmd.len());
+        let mut floors: Vec<Vec<f64>> = Vec::with_capacity(nuc.templates.per_cmd.len());
+        for t in nuc.templates.per_cmd.iter() {
+            let curve = plateau_curve(&nuc.st8.cs, &act_row, w, nuc.p.gate_frac, &t.centroid);
             let valid: Vec<bool> = curve.iter().map(|&v| v > -9.0e8).collect();
             floors.push(floor_track_nuclei(
                 &curve,
@@ -147,7 +147,12 @@ impl Engine {
         }
         let diag = nuclei_diag_on();
         let force_dtw = false;
-        let dim = nuc.templates.cents.first().map(|c| c.len()).unwrap_or(0);
+        let dim = nuc
+            .templates
+            .per_cmd
+            .first()
+            .map(|t| t.centroid.len())
+            .unwrap_or(0);
         let mut accepted: Vec<Accepted> = Vec::new();
         let mut seq_dbg = String::new();
         let mut n_nuc_pre = 0usize;
@@ -161,8 +166,8 @@ impl Engine {
                     round_half_even((tau + nuc.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
                 let mut best = (-1.0f64, 0usize);
                 let mut second = -1.0f64; // L0-b: second-best score (same form as the live path)
-                for (ci, cent) in nuc.templates.cents.iter().enumerate() {
-                    let c = pooled_cos(&nuc.st8.cs, g0, g1, cent);
+                for (ci, t) in nuc.templates.per_cmd.iter().enumerate() {
+                    let c = pooled_cos(&nuc.st8.cs, g0, g1, &t.centroid);
                     if c > best.0 {
                         second = best.0;
                         best = (c, ci);
@@ -208,8 +213,8 @@ impl Engine {
                 // Emission-level refractory watermark (same rule as flush_stage_run): live and replay-live agree bit for bit
                 for a in emit_word_instance(
                     &judged[k..=j],
-                    nuc.templates.seq_tmpl.get(cmd).and_then(|s| s.as_ref()),
-                    nuc.templates.exp_nuclei.get(cmd).copied().unwrap_or(1),
+                    nuc.templates.per_cmd.get(cmd).and_then(|t| t.seq.as_ref()),
+                    nuc.templates.per_cmd.get(cmd).map_or(1, |t| t.exp_nuclei),
                     nuc.p.min_conf,
                     force_dtw,
                     diag,

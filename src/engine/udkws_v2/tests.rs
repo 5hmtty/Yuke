@@ -231,10 +231,13 @@ fn live_golden_engine(exp_nuclei: usize, hold_frames: usize) -> Engine {
             ..NucleiParams::default()
         },
         templates: NucleiTemplates {
-            cents: vec![centroid],
+            per_cmd: vec![CommandTemplate {
+                centroid,
+                med_rows: 10.0,
+                exp_nuclei,
+                seq: None,
+            }],
             char_dur_prior: 0.32,
-            exp_nuclei: vec![exp_nuclei],
-            seq_tmpl: vec![None],
         },
         st8: St8Accum::new(),
         single_durs: Vec::new(),
@@ -622,22 +625,26 @@ fn construction_builds_nuclei_state_and_the_cache_reproduces_it() {
         r#"{"commands":{"tap":{"phrase":"打开"}}}"#,
     )
     .unwrap();
-    write_test_wav(&dir.join("command_recordings").join("tap_act_20261116_120000.wav"));
+    write_test_wav(
+        &dir.join("command_recordings")
+            .join("tap_act_20261116_120000.wav"),
+    );
 
     let md = dir.to_str().unwrap();
     let built = Engine::from_model_dir(md, &[] as &[String]).unwrap();
     assert_eq!(built.cmds(), ["tap"], "the marker key is the command set");
     let nuc = built.nuc.as_ref().expect("one command => nuclei state");
-    assert_eq!(nuc.templates.cents.len(), 1);
+    assert_eq!(nuc.templates.per_cmd.len(), 1);
+    let t = &nuc.templates.per_cmd[0];
     assert_eq!(
-        nuc.templates.cents[0].len(),
+        t.centroid.len(),
         built.enc.out_dim,
         "each centroid is one encoder embedding"
     );
-    let e = nuc.templates.exp_nuclei[0];
+    let e = t.exp_nuclei;
     assert!(e >= 1, "expected nuclei is at least 1 (got {e})");
     assert_eq!(
-        nuc.templates.seq_tmpl[0].is_some(),
+        t.seq.is_some(),
         e >= 2,
         "a sequence template exists exactly when the command is multi-nucleus (exp_nuclei={e})"
     );
@@ -649,15 +656,21 @@ fn construction_builds_nuclei_state_and_the_cache_reproduces_it() {
     // Cache path: same construction again, templates must be reproduced bit for bit.
     let cached = Engine::from_model_dir(md, &[] as &[String]).unwrap();
     let cn = cached.nuc.as_ref().expect("nuclei state");
-    assert_eq!(cn.templates.exp_nuclei, nuc.templates.exp_nuclei);
+    let ct = &cn.templates.per_cmd[0];
+    assert_eq!(ct.exp_nuclei, t.exp_nuclei);
+    assert_eq!(
+        ct.seq.is_some(),
+        t.seq.is_some(),
+        "the cache must reproduce the sequence decision"
+    );
     assert_eq!(
         cn.templates.char_dur_prior.to_bits(),
         nuc.templates.char_dur_prior.to_bits(),
         "the cached prior must match the on-the-fly value bit for bit"
     );
     assert_eq!(
-        cn.templates.cents[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-        nuc.templates.cents[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        ct.centroid.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        t.centroid.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
         "the cached centroid must match the on-the-fly value bit for bit"
     );
 
@@ -675,7 +688,13 @@ fn write_test_wav(path: &std::path::Path) {
     };
     let mut w = hound::WavWriter::create(path, spec).expect("create test wav");
     let mut i = 0usize;
-    for (secs, amp) in [(0.10f32, 0.0f32), (0.18, 0.3), (0.06, 0.0), (0.18, 0.3), (0.08, 0.0)] {
+    for (secs, amp) in [
+        (0.10f32, 0.0f32),
+        (0.18, 0.3),
+        (0.06, 0.0),
+        (0.18, 0.3),
+        (0.08, 0.0),
+    ] {
         let n = (16000.0 * secs) as usize;
         for _ in 0..n {
             let v = amp * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16000.0).sin();

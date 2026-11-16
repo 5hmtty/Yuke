@@ -1007,41 +1007,39 @@ fn tpl_act_flags(samples: &[f32]) -> Vec<bool> {
     act_flags_10ms_rel(samples)
 }
 
+/// Build every command's template plus the syllable-length prior (whole-directory regeneration).
 pub(crate) fn build_nuclei_templates(
     enc: &mut Encoder256,
     cr_dir: &std::path::Path,
     cmds: &[String],
     gate: f64,
-) -> anyhow::Result<(
-    Vec<Vec<f32>>,
-    f64,
-    Vec<f64>,
-    Vec<CmdSeqTemplate>,
-    Vec<usize>,
-)> {
-    let mut cents = Vec::with_capacity(cmds.len());
-    let mut med_rows_all: Vec<f64> = Vec::with_capacity(cmds.len());
-    let mut seq_all: Vec<CmdSeqTemplate> = Vec::with_capacity(cmds.len());
-    let mut exp_all: Vec<usize> = Vec::with_capacity(cmds.len());
+) -> anyhow::Result<(Vec<CommandTemplate>, f64)> {
+    let mut per_cmd: Vec<CommandTemplate> = Vec::with_capacity(cmds.len());
     for cmd in cmds {
-        let t = build_nuclei_template_for_cmd(enc, cr_dir, cmd, cmds, gate)?;
-        cents.push(t.centroid);
-        med_rows_all.push(t.med_rows);
-        seq_all.push(t.seq);
-        exp_all.push(t.exp_nuclei);
+        per_cmd.push(build_nuclei_template_for_cmd(enc, cr_dir, cmd, cmds, gate)?);
     }
-    let prior = med_rows_all.iter().sum::<f64>() / med_rows_all.len().max(1) as f64 * 0.08;
-    Ok((cents, prior, med_rows_all, seq_all, exp_all))
+    // sum/len*0.08 -- floating point is not associative, so keep the order (and the expression) identical
+    // to prior_from_med_rows: startup's cached prior must match this one bit for bit.
+    let prior = per_cmd.iter().map(|t| t.med_rows).sum::<f64>() / per_cmd.len().max(1) as f64 * 0.08;
+    Ok((per_cmd, prior))
 }
 
-/// Complete single-command syllable-nucleus template (returned by build_nuclei_template_for_cmd):
-/// whole-word mean centroid (the current identity template) + duration prior + sequence templates.
+/// One command's acoustic template -- the single per-command shape of the whole pipeline.
+///
+/// `build_nuclei_template_for_cmd` and `nuclei_cache` produce it; `construct::plan_templates` then rewrites
+/// `exp_nuclei` (phrase cap + multi-nuclei override) and may drop `seq` before it lands in `NucleiTemplates`.
+/// The on-disk `CmdEntry` keeps the pre-policy numbers, so nothing downstream may assume `exp_nuclei` is the
+/// median from the recordings once construction has run.
 #[derive(Debug, Clone)]
-pub(crate) struct CmdNucleiTemplate {
+pub(crate) struct CommandTemplate {
+    /// Whole-word mean centroid (the identity template)
     pub centroid: Vec<f32>,
+    /// Median row count of the recordings (input to the syllable-length prior)
     pub med_rows: f64,
-    pub seq: CmdSeqTemplate,
+    /// Expected nucleus count for this command
     pub exp_nuclei: usize,
+    /// Per-recording character centroids; `None` = not a sequence command (one nucleus, or every split failed)
+    pub seq: Option<CmdSeqTemplate>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1058,7 +1056,7 @@ pub(crate) fn build_nuclei_template_for_cmd(
     cmd: &str,
     cand: &[String],
     gate: f64,
-) -> anyhow::Result<CmdNucleiTemplate> {
+) -> anyhow::Result<CommandTemplate> {
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(cr_dir)
         .with_context(|| format!("failed to read command_recordings: {}", cr_dir.display()))?
         .flatten()
@@ -1185,13 +1183,14 @@ pub(crate) fn build_nuclei_template_for_cmd(
             .map(|&x| x as usize)
             .collect::<Vec<_>>()
     );
-    Ok(CmdNucleiTemplate {
+    Ok(CommandTemplate {
         centroid: mean,
         med_rows: median_of(&rec_cnt).unwrap_or(4.0).max(3.0),
-        seq: CmdSeqTemplate {
+        // The builder clears seq_recs when exp_nuclei < 2, so "empty" is the only "no sequence" case
+        seq: (!seq_recs.is_empty()).then(|| CmdSeqTemplate {
             recs: seq_recs,
             n: exp_nuclei,
-        },
+        }),
         exp_nuclei,
     })
 }
@@ -1201,13 +1200,12 @@ struct OfflineNuclei {
     samples: Vec<f32>,
 }
 
-/// Per-command acoustic templates and identity priors (shared by offline and live).
+/// Per-command acoustic templates plus the identity prior (shared by offline and live).
 struct NucleiTemplates {
-    cents: Vec<Vec<f32>>, // Aligned with self.cmds
-    char_dur_prior: f64,  // Template syllable-length prior
-    exp_nuclei: Vec<usize>,
-    // Command sequence template (None = not a sequence command: n == 1 builds none / every character split failed -> grouping).
-    seq_tmpl: Vec<Option<CmdSeqTemplate>>,
+    /// Aligned with `Engine::cmds` (same order, same length)
+    per_cmd: Vec<CommandTemplate>,
+    /// Template syllable-length prior (seconds per character)
+    char_dur_prior: f64,
 }
 
 /// nuclei path state (replay: streaming=false accumulates all samples and computes once at finish; live: streaming=true
@@ -1221,7 +1219,7 @@ impl NucleiState {
     fn set_mode(&mut self, streaming: bool) {
         match (streaming, &self.mode) {
             (true, NucleiMode::Live(_)) | (false, NucleiMode::Offline(_)) => {}
-            (true, _) => self.mode = NucleiMode::Live(LiveNuclei::new(self.templates.cents.len())),
+            (true, _) => self.mode = NucleiMode::Live(LiveNuclei::new(self.templates.per_cmd.len())),
             (false, _) => {
                 self.mode = NucleiMode::Offline(OfflineNuclei {
                     samples: Vec::new(),
@@ -1331,17 +1329,14 @@ pub fn gen_embed_proto(model_dir: &str, encoder: Option<&str>, gate: f64) -> any
     let k = EngineParams::default().k;
     let cmds_all: Vec<String> = per_cmd.keys().cloned().collect();
     match build_nuclei_templates(&mut enc, &cr_dir, &cmds_all, gate) {
-        Ok((cents, _prior, med_rows, seqs, exps)) => {
+        Ok((templates, _prior)) => {
             crate::nuclei_cache::store_full(
                 model_dir,
                 &enc.src_md5,
                 k,
                 &cr_dir,
                 &cmds_all,
-                &cents,
-                &med_rows,
-                &seqs,
-                &exps,
+                &templates,
             );
         }
         Err(e) => eprintln!(

@@ -243,7 +243,7 @@ impl LiveNuclei {
             // Same-command adaptive merge hole (rows), recomputed per row because single_durs changes on burst close
             let max_hole = merge_hole_rows(inp.p, single_durs);
             self.hold.begin_row();
-            for ci in 0..inp.templates.cents.len() {
+            for ci in 0..inp.templates.per_cmd.len() {
                 if self.routes.get(ci).copied() == Some(Route::Hold) {
                     self.advance_hold_row(inp, ci, g);
                     continue;
@@ -279,7 +279,7 @@ impl LiveNuclei {
                 &inp.st8.cs,
                 (g + 1 - w).saturating_sub(hb),
                 (g + 1) - hb,
-                &inp.templates.cents[ci],
+                &inp.templates.per_cmd[ci].centroid,
             );
             let gate = window_gate(inp.act, inp.act_base, g, w);
             let valid = gate >= inp.p.gate_frac;
@@ -336,7 +336,7 @@ impl LiveNuclei {
                 &inp.st8.cs,
                 (g + 1 - hw).saturating_sub(hb),
                 (g + 1) - hb,
-                &inp.templates.cents[ci],
+                &inp.templates.per_cmd[ci].centroid,
             );
             let gate = window_gate(inp.act, inp.act_base, g, hw);
             self.hold.step(ci, g, cosv, gate);
@@ -506,14 +506,18 @@ impl LiveNuclei {
             }
             let emit_frame = (self.env_base + self.env.len()).saturating_sub(1);
             let emit_ctx = EmitCtx {
-                exp: &inp.templates.exp_nuclei,
-                seq: &inp.templates.seq_tmpl,
+                templates: &inp.templates.per_cmd,
                 min_conf: inp.p.min_conf,
                 force_dtw: false,
                 diag: nuclei_diag_on(),
                 cmds: inp.cmds,
             };
-            let dim = inp.templates.cents.first().map(|c| c.len()).unwrap_or(0);
+            let dim = inp
+                .templates
+                .per_cmd
+                .first()
+                .map(|t| t.centroid.len())
+                .unwrap_or(0);
             let diag_ident = diag_ident_on();
             for (pf, _h, bseq) in self.pending_ident[..ready_until].iter() {
                 let tau = *pf as f64 * 0.01;
@@ -526,12 +530,12 @@ impl LiveNuclei {
                 }
                 let mut best = (-1.0f64, 0usize);
                 let mut second = -1.0f64;
-                for (ci, cent) in inp.templates.cents.iter().enumerate() {
+                for (ci, t) in inp.templates.per_cmd.iter().enumerate() {
                     let c = pooled_cos(
                         &inp.st8.cs,
                         g0.saturating_sub(hb),
                         g1.saturating_sub(hb),
-                        cent,
+                        &t.centroid,
                     );
                     if c > best.0 {
                         second = best.0;
@@ -606,8 +610,7 @@ impl LiveNuclei {
         }
         if let Some((_, list)) = self.stage.take() {
             let emit_ctx = EmitCtx {
-                exp: &inp.templates.exp_nuclei,
-                seq: &inp.templates.seq_tmpl,
+                templates: &inp.templates.per_cmd,
                 min_conf: inp.p.min_conf,
                 force_dtw: false,
                 diag: nuclei_diag_on(),

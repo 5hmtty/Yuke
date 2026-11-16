@@ -25,12 +25,24 @@ pub(super) struct NucJudged {
 
 /// Emission context (shared by live staging and close-flush; replay calls emit_word_instance directly).
 pub(super) struct EmitCtx<'a> {
-    pub(super) exp: &'a [usize],
-    pub(super) seq: &'a [Option<CmdSeqTemplate>],
+    /// Per-command templates, aligned with `cmds`
+    pub(super) templates: &'a [CommandTemplate],
     pub(super) min_conf: f64,
     pub(super) force_dtw: bool,
     pub(super) diag: bool,
     pub(super) cmds: &'a [String],
+}
+
+impl EmitCtx<'_> {
+    /// Expected nucleus count of `cmd` (1 when the index is out of range: never merge on bad input).
+    fn exp(&self, cmd: usize) -> usize {
+        self.templates.get(cmd).map_or(1, |t| t.exp_nuclei).max(1)
+    }
+
+    /// Sequence template of `cmd`, if it is a sequence command.
+    fn seq(&self, cmd: usize) -> Option<&CmdSeqTemplate> {
+        self.templates.get(cmd).and_then(|t| t.seq.as_ref())
+    }
 }
 
 // -- scoring primitives --
@@ -292,8 +304,8 @@ pub(super) fn flush_stage_run(
     let cmd = run[0].cmd;
     for a in emit_word_instance(
         run,
-        ctx.seq.get(cmd).and_then(|s| s.as_ref()),
-        ctx.exp.get(cmd).copied().unwrap_or(1),
+        ctx.seq(cmd),
+        ctx.exp(cmd),
         ctx.min_conf,
         ctx.force_dtw,
         ctx.diag,
@@ -354,7 +366,7 @@ pub(super) fn stage_append(
     }
     list.push(n);
     let cmd = list.last().unwrap().cmd;
-    let exp = ctx.exp.get(cmd).copied().unwrap_or(1).max(1);
+    let exp = ctx.exp(cmd);
     if list.len() >= exp {
         // b) the expected nucleus count is reached -> evaluate and emit
         let taken = std::mem::take(list);
@@ -408,7 +420,8 @@ mod tests {
         let mut stage: Option<(u64, Vec<NucJudged>)> = None;
         let mut acc: Vec<Accepted> = Vec::new();
         let mut refr = 0usize;
-        let c = ctx(&[2, 4], &[], 0.45);
+        let tpls = [tpl(2, None), tpl(4, None)];
+        let c = ctx(&tpls, 0.45);
         let seq = 7u64;
         for n in [
             nuc(30, 0, 0.5),
@@ -438,7 +451,8 @@ mod tests {
         let mut stage: Option<(u64, Vec<NucJudged>)> = None;
         let mut acc: Vec<Accepted> = Vec::new();
         let mut refr = 0usize;
-        let c = ctx(&[2], &[], 0.45);
+        let tpls = [tpl(2, None)];
+        let c = ctx(&tpls, 0.45);
         stage_append(&c, &mut stage, 1, nuc(30, 0, 0.6), &mut acc, 0, &mut refr);
         assert_eq!(acc.len(), 0); // Under the cap, keep it staged
         stage_append(&c, &mut stage, 2, nuc(200, 0, 0.7), &mut acc, 0, &mut refr);
@@ -461,7 +475,8 @@ mod tests {
         let mut stage: Option<(u64, Vec<NucJudged>)> = None;
         let mut acc: Vec<Accepted> = Vec::new();
         let mut refr = 0usize;
-        let c = ctx(&[1], &[], 0.45);
+        let tpls = [tpl(1, None)];
+        let c = ctx(&tpls, 0.45);
         for n in [
             nuc(100, 0, 0.7),
             nuc(150, 0, 0.8),
@@ -483,7 +498,8 @@ mod tests {
         let mut stage: Option<(u64, Vec<NucJudged>)> = None;
         let mut acc: Vec<Accepted> = Vec::new();
         let mut refr = 0usize;
-        let c = ctx(&[1], &[], 0.45);
+        let tpls = [tpl(1, None)];
+        let c = ctx(&tpls, 0.45);
         stage_append(&c, &mut stage, 1, nuc(100, 0, 0.7), &mut acc, 57, &mut refr);
         assert_eq!(acc.len(), 1);
         stage_append(&c, &mut stage, 2, nuc(150, 0, 0.8), &mut acc, 57, &mut refr);
@@ -504,7 +520,8 @@ mod tests {
         let mut stage: Option<(u64, Vec<NucJudged>)> = None;
         let mut acc: Vec<Accepted> = Vec::new();
         let mut refr = 0usize;
-        let c = ctx(&[2], &[], 0.45);
+        let tpls = [tpl(2, None)];
+        let c = ctx(&tpls, 0.45);
         for n in [
             nuc(100, 0, 0.7),
             nuc(130, 0, 0.8),
@@ -690,11 +707,20 @@ mod tests {
         v
     }
 
-    /// Build an emission context (exp/seq/min_conf; no diag output)
-    fn ctx<'a>(exp: &'a [usize], seq: &'a [Option<CmdSeqTemplate>], min_conf: f64) -> EmitCtx<'a> {
-        EmitCtx {
-            exp,
+    /// One template with `exp` expected nuclei and an optional sequence (centroid unused by these tests)
+    fn tpl(exp: usize, seq: Option<CmdSeqTemplate>) -> CommandTemplate {
+        CommandTemplate {
+            centroid: vec![0.0; 4],
+            med_rows: 10.0,
+            exp_nuclei: exp,
             seq,
+        }
+    }
+
+    /// Build an emission context (per-command templates + min_conf; no diag output)
+    fn ctx(templates: &[CommandTemplate], min_conf: f64) -> EmitCtx<'_> {
+        EmitCtx {
+            templates,
             min_conf,
             force_dtw: false,
             diag: false,

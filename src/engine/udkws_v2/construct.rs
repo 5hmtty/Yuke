@@ -97,14 +97,13 @@ pub(super) fn build_nuclei_state(
     let loaded = built.with_context(|| {
         format!("failed to build the syllable-nucleus templates (model_dir={model_dir})")
     })?;
-    let plan = plan_templates(&phrase_cap, &multi_ov, &loaded.exps, loaded.seqs);
+    let mut per_cmd = loaded.per_cmd;
+    plan_templates(&mut per_cmd, &phrase_cap, &multi_ov);
     let state = NucleiState {
         p: NucleiParams::from_v2(p),
         templates: NucleiTemplates {
-            cents: loaded.cents,
+            per_cmd,
             char_dur_prior: loaded.prior,
-            exp_nuclei: plan.exp_nuclei,
-            seq_tmpl: plan.seq,
         },
         st8: St8Accum::new(),
         single_durs: Vec::new(),
@@ -118,46 +117,35 @@ pub(super) fn build_nuclei_state(
     Ok(Some(state))
 }
 
-/// What the engine should expect of each command.
-pub(super) struct TemplatePlan {
-    pub exp_nuclei: Vec<usize>,
-    pub seq: Vec<Option<CmdSeqTemplate>>,
-}
-
-/// Template policy, one function because both answers turn on the same question: is this command really
-/// multi-nucleus?
+/// Template policy, applied in place: turn the template's own numbers into what the engine runs with.
 ///
-/// * a sequence template with n >= 2 makes the median nucleus count per recording authoritative -- it is
-///   closer to real segmentation than the phrase -- floored by the phrase syllable count;
-/// * a single-nucleus template keeps its own count; a template with no nucleus falls back to the phrase;
-/// * `multi_nuclei = false` forces one nucleus and drops the sequence template.
+/// * a sequence template makes the median nucleus count per recording authoritative -- it is closer to real
+///   segmentation than the phrase -- floored by the phrase syllable count;
+/// * a template without a sequence keeps its own count; zero nuclei falls back to the phrase;
+/// * `multi_nuclei = false` forces one nucleus and drops the sequence template;
+/// * a single-syllable phrase (cap < 2) never uses sequence mode.
+///
+/// In place because the two answers (how many nuclei, which sequence) turn on the same question: a command
+/// expected to be multi-nucleus but without a sequence template is an inconsistent state, and the cache
+/// validity rules have to re-check it on every start.
 pub(super) fn plan_templates(
+    per_cmd: &mut [CommandTemplate],
     phrase_cap: &[usize],
     multi_ov: &[Option<bool>],
-    built: &[usize],
-    seqs: Vec<CmdSeqTemplate>,
-) -> TemplatePlan {
-    let exp_nuclei: Vec<usize> = (0..built.len())
-        .map(|i| {
-            let from_templates = if built[i] >= 2 && !seqs[i].recs.is_empty() {
-                phrase_cap[i].max(built[i])
-            } else if built[i] >= 1 {
-                built[i]
-            } else {
-                phrase_cap[i].max(1)
-            };
-            crate::config::apply_multi_override(from_templates, multi_ov[i])
-        })
-        .collect();
-    let seq = seqs
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| {
-            (multi_ov[i] != Some(false) && phrase_cap[i] >= 2 && s.n >= 2 && !s.recs.is_empty())
-                .then_some(s)
-        })
-        .collect();
-    TemplatePlan { exp_nuclei, seq }
+) {
+    for (i, t) in per_cmd.iter_mut().enumerate() {
+        let from_templates = if t.exp_nuclei >= 2 && t.seq.is_some() {
+            phrase_cap[i].max(t.exp_nuclei)
+        } else if t.exp_nuclei >= 1 {
+            t.exp_nuclei
+        } else {
+            phrase_cap[i].max(1)
+        };
+        t.exp_nuclei = crate::config::apply_multi_override(from_templates, multi_ov[i]);
+        if multi_ov[i] == Some(false) || phrase_cap[i] < 2 {
+            t.seq = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -171,10 +159,16 @@ mod tests {
             .collect()
     }
 
-    fn seq(n: usize) -> CmdSeqTemplate {
-        CmdSeqTemplate {
-            recs: vec![vec![vec![0.0f32; 256]]],
-            n,
+    /// A template with `nuclei` expected nuclei and (optionally) a sequence template over `seq_n` nuclei.
+    fn tpl(nuclei: usize, seq_n: Option<usize>) -> CommandTemplate {
+        CommandTemplate {
+            centroid: vec![0.0; 2],
+            med_rows: 10.0,
+            exp_nuclei: nuclei,
+            seq: seq_n.map(|n| CmdSeqTemplate {
+                recs: vec![vec![vec![0.0; 2]]],
+                n,
+            }),
         }
     }
 
@@ -204,42 +198,46 @@ mod tests {
         );
     }
 
-    /// The four branches of `plan_templates`, one per line: what the engine promises the UI.
+    /// The branches of `plan_templates`, one per line: what the engine promises the UI and the counters.
     #[test]
     fn plan_templates_derives_expected_nuclei_and_keeps_sequences() {
-        // (phrase_cap, multi_ov, built nuclei, template n) -> (exp_nuclei, sequence kept)
+        // ((phrase cap, override, template nuclei, sequence nuclei), (expected nuclei, sequence kept))
         let cases = [
-            ((2usize, None, 2usize, 2usize), (2usize, true)), // sequence template is authoritative
-            ((3, None, 2, 2), (3, true)), // floored by the phrase syllable count
-            ((2, None, 1, 1), (1, false)), // single-nucleus template
-            ((3, None, 0, 0), (3, false)), // no nucleus counted -> phrase
-            ((2, Some(false), 2, 2), (1, false)), // user forced a single nucleus
-            ((1, None, 2, 2), (2, false)), // phrase says 1 syllable: no sequence template
+            ((2usize, None, 2usize, Some(2usize)), (2usize, true)), // sequence template is authoritative
+            ((3, None, 2, Some(2)), (3, true)), // floored by the phrase syllable count
+            ((2, None, 1, None), (1, false)),   // single-nucleus template
+            ((3, None, 0, None), (3, false)),   // no nucleus counted -> phrase
+            ((2, Some(false), 2, Some(2)), (1, false)), // user forced a single nucleus
+            ((2, None, 2, None), (2, false)),   // multi-nucleus but no sequence built
+            ((1, None, 2, Some(2)), (2, false)), // single-syllable phrase: sequence mode is never used
         ];
-        for ((phrase, ov, built, n), (want_exp, want_seq)) in cases {
-            let plan = plan_templates(&[phrase], &[ov], &[built], vec![seq(n)]);
+        for ((phrase, ov, built, seq_n), (want_exp, want_seq)) in cases {
+            let mut per_cmd = [tpl(built, seq_n)];
+            plan_templates(&mut per_cmd, &[phrase], &[ov]);
             assert_eq!(
-                plan.exp_nuclei,
-                [want_exp],
-                "phrase={phrase} ov={ov:?} built={built} n={n}"
+                per_cmd[0].exp_nuclei, want_exp,
+                "phrase={phrase} ov={ov:?} built={built} seq={seq_n:?}"
             );
             assert_eq!(
-                plan.seq[0].is_some(),
+                per_cmd[0].seq.is_some(),
                 want_seq,
-                "phrase={phrase} ov={ov:?} built={built} n={n}"
+                "phrase={phrase} ov={ov:?} built={built} seq={seq_n:?}"
             );
         }
     }
 
-    /// A command whose template has no recording rows: `recs` empty must not be treated as a sequence.
+    /// Applying the policy twice must not change anything the first application decided (construction
+    /// runs it once, but a hot reload path must stay idempotent).
     #[test]
-    fn plan_templates_ignores_an_empty_sequence() {
-        let empty = CmdSeqTemplate {
-            recs: Vec::new(),
-            n: 2,
-        };
-        let plan = plan_templates(&[2], &[None], &[2], vec![empty]);
-        assert_eq!(plan.exp_nuclei, [2], "falls back to the built count");
-        assert!(plan.seq[0].is_none(), "no rows, no sequence template");
+    fn plan_templates_is_idempotent() {
+        let mut per_cmd = [tpl(2, Some(2))];
+        plan_templates(&mut per_cmd, &[3], &[None]);
+        let once = (per_cmd[0].exp_nuclei, per_cmd[0].seq.is_some());
+        plan_templates(&mut per_cmd, &[3], &[None]);
+        assert_eq!(
+            (per_cmd[0].exp_nuclei, per_cmd[0].seq.is_some()),
+            once,
+            "a second application must not build a sequence back or inflate the count"
+        );
     }
 }
