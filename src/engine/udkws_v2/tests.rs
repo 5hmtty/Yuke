@@ -521,7 +521,7 @@ fn load_candidate_cmd_ids_merges_both_sources() {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     // Both missing -> empty
-    assert!(load_candidate_cmd_ids(d.to_str().unwrap()).is_empty());
+    assert!(super::proto_io::load_candidate_cmd_ids(d.to_str().unwrap()).is_empty());
     // commands.json's top-level shape is mainly {"commands":{...}}
     std::fs::write(
         d.join("commands.json"),
@@ -533,7 +533,7 @@ fn load_candidate_cmd_ids_merges_both_sources() {
         r#"{"s": {"0": []}, "jump": {"0": []}}"#,
     )
     .unwrap();
-    let got = load_candidate_cmd_ids(d.to_str().unwrap());
+    let got = super::proto_io::load_candidate_cmd_ids(d.to_str().unwrap());
     assert_eq!(
         got,
         vec!["jump", "new_cmd_1", "s"],
