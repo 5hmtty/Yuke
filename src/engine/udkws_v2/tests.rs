@@ -261,8 +261,8 @@ fn live_golden_seed(eng: &mut Engine, env: &[f64]) {
             live_golden_row(c)
         })
         .collect();
-    eng.act_frames = (0..FRAMES).map(|f| (32..=184).contains(&f)).collect();
-    eng.act_base = 0;
+    eng.front.act_frames = (0..FRAMES).map(|f| (32..=184).contains(&f)).collect();
+    eng.front.act_base = 0;
     let nuc = eng.nuc.as_mut().expect("nuclei state");
     nuc.st8.feed_chunk(0, rows[..16].to_vec(), FRAMES);
     // Feeding block 16 flushes rows 0-15 (block k only makes groups < k final).
@@ -306,13 +306,13 @@ fn poll_dispatch_follows_run_mode() {
     );
 
     eng.nuc = None; // 0-command engine
-    eng.act_frames = vec![true; 5000];
+    eng.front.act_frames = vec![true; 5000];
     assert!(
         eng.poll().is_empty(),
         "an engine without commands never emits triggers"
     );
     assert_eq!(
-        eng.act_frames.len(),
+        eng.front.act_frames.len(),
         3000,
         "act_frames must still be trimmed without commands"
     );
@@ -529,4 +529,70 @@ fn load_candidate_cmd_ids_merges_both_sources() {
         "union, deduped and sorted; non-commands keys not collected: {got:?}"
     );
     std::fs::remove_dir_all(d).ok();
+}
+
+/// Front-end frame accounting: one 10 ms activity frame per 160 samples, one 25 ms mel frame per
+/// 160 samples, the 48 k-sample tail trim and the final tail flush. These are the numbers the
+/// streaming path depends on (`act_frames[n]` = activity of absolute frame n, `mel_total` = encoder
+/// pump position), so they are pinned here before the front end is moved into its own type.
+#[test]
+fn front_end_frame_accounting_and_trim() {
+    let mut eng = live_golden_engine(1, 25);
+    eng.nuc = None; // pure front end: no nuclei state, nothing consumes the rows
+    let block = vec![0.01f32; 160];
+    for _ in 0..400 {
+        eng.push_samples(&block); // 4 s = 64000 samples
+    }
+    assert_eq!(
+        eng.front.act_frames.len(),
+        400,
+        "one 10 ms activity frame per 160 samples"
+    );
+    assert_eq!(
+        eng.front.act_base, 0,
+        "no head trimming below the 30 s window"
+    );
+    assert_eq!(
+        eng.front.mel_total, 398,
+        "a 400-sample mel frame starts every 160 samples"
+    );
+    assert!(
+        eng.front.sample_base > 0,
+        "the head must be trimmed once the consumed prefix exceeds 48 k samples"
+    );
+    assert!(
+        eng.front.sample_buf.len() <= 48_000 + 160,
+        "the raw sample buffer stays bounded (got {})",
+        eng.front.sample_buf.len()
+    );
+    assert_eq!(
+        eng.front.sample_base + eng.front.sample_buf.len(),
+        64000,
+        "base+len identity after trimming"
+    );
+    assert_eq!(eng.front.next_chunk % 8, 0, "the pump advances on hop 8");
+    assert!(
+        eng.front.next_chunk + eng.enc.chunk_frames > eng.front.mel_total,
+        "no full 29-frame chunk is pending (next_chunk={} mel_total={})",
+        eng.front.next_chunk,
+        eng.front.mel_total
+    );
+
+    // Final flush: a short session (0.25 s) has no full chunk while streaming, but finish() zero-pads
+    // the tail and pushes it, so the pump runs past mel_total. Same engine, fresh front end
+    // (one fewer ONNX session to tear down when the test process exits).
+    let mut tail = eng;
+    tail.front = FrontEnd::new();
+    for _ in 0..25 {
+        tail.push_samples(&block); // 4000 samples -> 23 mel frames
+    }
+    assert_eq!(tail.front.mel_total, 23);
+    assert_eq!(tail.front.next_chunk, 0, "23 < 29 frames: nothing is pushed yet");
+    tail.finish();
+    assert!(
+        tail.front.next_chunk > tail.front.mel_total,
+        "finish() must flush the tail (next_chunk={} mel_total={})",
+        tail.front.next_chunk,
+        tail.front.mel_total
+    );
 }

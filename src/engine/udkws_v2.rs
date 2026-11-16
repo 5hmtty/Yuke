@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 mod align;
 mod counter;
+mod front;
 mod hold;
 mod identity;
 mod kernels;
@@ -21,6 +22,7 @@ mod types;
 
 use align::St8Accum;
 use counter::{LIVE_Q_WINDOW_FRAMES, LiveCounter, RollingQuantile, SosForward};
+use front::FrontEnd;
 use hold::HoldState;
 use identity::{
     Accepted, EmitCtx, NucJudged, emit_word_instance, flush_stage_run, pooled_cos, stage_append,
@@ -429,22 +431,8 @@ pub struct Engine {
     p: EngineParams,
     cmds: Vec<String>,
 
-    // -- mel frame stream (encoder input) --
-    mel: Vec<Vec<f32>>, // Unconsumed mel frames (80-dim); origin = mel_base
-    mel_base: usize,    // Absolute frame number of mel[0]
-    mel_total: usize,   // Total absolute frames fed in
-    next_chunk: usize,  // Absolute frame where the next block starts (step hop=8)
-
-    // -- energy activity (10 ms frame grid) --
-    act_frames: Vec<bool>,
-    /// Absolute frame number of act_frames[0] (re-based after head trimming on the nuclei live path).
-    act_base: usize,
-    /// Raw sample buffer (shared by the magnitude-spectrum front end and activity detection; origin = sample_base)
-    sample_buf: Vec<f32>,
-    sample_base: usize,
-    act_fed: usize, // Frames whose activity flag is computed
-    mel_fed: usize, // mel frames extracted (= mel_total)
-    act_noise_floor: Option<f64>,
+    /// Sample -> activity/mel -> encoder pipeline (owns the raw buffer and both frame grids)
+    front: FrontEnd,
 
     accepted: Vec<Accepted>,
     emitted: usize, // Number of accepted entries already emitted
@@ -677,17 +665,7 @@ impl Engine {
             enc,
             p,
             cmds,
-            mel: Vec::new(),
-            mel_base: 0,
-            mel_total: 0,
-            next_chunk: 0,
-            act_frames: Vec::new(),
-            act_base: 0,
-            act_noise_floor: None,
-            sample_buf: Vec::new(),
-            sample_base: 0,
-            act_fed: 0,
-            mel_fed: 0,
+            front: FrontEnd::new(),
             accepted: Vec::new(),
             emitted: 0,
             rejected: 0,
@@ -834,12 +812,8 @@ impl Engine {
 
     pub fn push_samples(&mut self, samples: &[f32]) {
         self.feed_nuclei_envelope(samples);
-        self.sample_buf.extend_from_slice(samples);
-        self.feed_activity_frames();
-        self.feed_mel_frames();
-        self.mel_total = self.mel_fed;
-        self.trim_sample_buf();
-        self.pump(false);
+        let sink = self.nuc.as_mut().map(|n| &mut n.st8);
+        self.front.push_samples(samples, &self.p, &mut self.enc, sink);
     }
 
     /// Nuclei path: offline accumulates all samples (filtfilt is non-causal);
@@ -911,104 +885,6 @@ impl Engine {
         }
     }
 
-    fn feed_activity_frames(&mut self) {
-        let total = self.sample_base + self.sample_buf.len();
-        while (self.act_fed + 1) * 160 <= total {
-            let off = self.act_fed * 160 - self.sample_base;
-            let seg = &self.sample_buf[off..off + 160];
-            let rms = (seg.iter().map(|s| s * s).sum::<f32>() / 160.0).sqrt() + 1e-9;
-            let db = 20.0 * (rms as f64).log10();
-            let gate = act_gate_step(&mut self.act_noise_floor, db, &self.p);
-            self.act_frames.push(db > gate);
-            self.act_fed += 1;
-        }
-    }
-
-    fn feed_mel_frames(&mut self) {
-        let total = self.sample_base + self.sample_buf.len();
-        while self.mel_fed * 160 + 400 <= total {
-            let off = self.mel_fed * 160 - self.sample_base;
-            let frame = self.sample_buf[off..off + 400].to_vec();
-            self.mel.push(v2_amp_frame(&frame));
-            self.mel_fed += 1;
-        }
-    }
-
-    fn trim_sample_buf(&mut self) {
-        let keep = self.act_fed.min(self.mel_fed) * 160 - self.sample_base;
-        if keep > 48000 {
-            self.sample_buf.drain(..keep);
-            self.sample_base += keep;
-        }
-    }
-
-    /// Encoder pump: push one block once a full 29-frame chunk is available (step 8); at final, zero-pad the tail (processed_lens).
-    fn pump(&mut self, final_flush: bool) {
-        loop {
-            let avail = self.mel_total;
-            if self.next_chunk + self.enc.chunk_frames <= avail {
-                let s = self.next_chunk - self.mel_base;
-                let mut chunk = Array2::<f32>::zeros((self.enc.chunk_frames, MEL_BINS));
-                for i in 0..self.enc.chunk_frames {
-                    let row = &self.mel[s + i];
-                    for b in 0..MEL_BINS {
-                        chunk[[i, b]] = row[b];
-                    }
-                }
-                let start = self.next_chunk;
-                self.run_chunk_store(&chunk, self.enc.chunk_frames as i64, start);
-                self.next_chunk += 8; // fixed hop = 8
-            } else if final_flush && self.next_chunk < avail && avail >= 10 {
-                while self.next_chunk < avail {
-                    let n = (avail - self.next_chunk).min(self.enc.chunk_frames);
-                    let s = self.next_chunk - self.mel_base;
-                    let mut chunk = Array2::<f32>::zeros((self.enc.chunk_frames, MEL_BINS));
-                    for i in 0..n {
-                        let row = &self.mel[s + i];
-                        for b in 0..MEL_BINS {
-                            chunk[[i, b]] = row[b];
-                        }
-                    }
-                    let start = self.next_chunk;
-                    self.run_chunk_store(&chunk, n as i64, start);
-                    self.next_chunk += 8; // fixed hop = 8
-                }
-            } else {
-                break;
-            }
-            // mel trimming: the step (8) exceeds the in-block coverage (4), so consumed frames are never needed again
-            let drop = self.next_chunk - self.mel_base;
-            if drop > 4096 {
-                self.mel.drain(..drop.min(self.mel.len()));
-                self.mel_base += drop;
-            }
-        }
-    }
-
-    /// One block of inference plus row storage (rows whose idx exceeds the fed frame count are dropped)
-    fn run_chunk_store(&mut self, chunk: &Array2<f32>, proc_len: i64, chunk_start: usize) {
-        let rows = match self.enc.run_chunk(chunk, proc_len) {
-            Ok(rows) => rows,
-            Err(e) => {
-                static RUN_CHUNK_FAILS: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
-                let n = RUN_CHUNK_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if n == 1 || n % 100 == 0 {
-                    eprintln!(
-                        "[engine] encoder inference failed (attempt {n}): {e:#} -- this block's rows are missing, affecting syllable-nucleus counting"
-                    );
-                }
-                return;
-            }
-        };
-        if let Some(nuc) = self.nuc.as_mut()
-            && chunk_start % 8 == 0
-        {
-            let end = chunk_start + (proc_len.max(0) as usize);
-            nuc.st8.feed_chunk(chunk_start / 8, rows, end);
-        }
-    }
-
     fn housekeeping_nuclei_live(&mut self) {
         const DROP_ST8_ROWS: usize = 4000; // 80 ms rows ≈ 320 s (trimmed roughly every 3 min)
         const KEEP_ACT_FRAMES: usize = 3000; // 30 s at 100 Hz (60x headroom over the gating window and the burst walk-back)
@@ -1031,11 +907,12 @@ impl Engine {
             }
         }
         // 2) act_frames head trimming
-        trim_act_head(&mut self.act_frames, &mut self.act_base, KEEP_ACT_FRAMES);
+        self.front.retain_act_frames(KEEP_ACT_FRAMES);
     }
 
     pub fn finish(&mut self) {
-        self.pump(true);
+        let sink = self.nuc.as_mut().map(|n| &mut n.st8);
+        self.front.pump(&mut self.enc, sink, true);
         match self.run_mode() {
             RunMode::Idle => {}
             RunMode::Live => self.advance_nuclei_live(true),

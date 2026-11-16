@@ -4,7 +4,7 @@ impl Engine {
     /// Syllable-nucleus counting, final form: 80 ms plateau -> energy burst -> per-nucleus F1 envelope counting + per-nucleus identity -> trigger.
     pub(super) fn finish_nuclei(&mut self) -> anyhow::Result<()> {
         // Snapshot the read-only self data first (avoiding a conflict with the mutable borrow of nuc)
-        let act_frames: Vec<bool> = self.act_frames.clone();
+        let act_frames: Vec<bool> = self.front.act_frames.clone();
         let cmds: Vec<String> = self.cmds.clone();
         let nuc = self.nuc.as_mut().context("nuclei state not initialised")?;
         let offline = match &nuc.mode {

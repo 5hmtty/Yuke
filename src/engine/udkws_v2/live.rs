@@ -10,7 +10,7 @@ impl Engine {
             NucleiMode::Live(live) => live,
             NucleiMode::Offline(_) => return,
         };
-        let act = &self.act_frames; // Disjoint field borrow with respect to nuc
+        let act = &self.front.act_frames; // Disjoint field borrow with respect to nuc
         if final_flush {
             nuc.st8.finish();
         }
@@ -19,7 +19,7 @@ impl Engine {
             templates: &nuc.templates,
             st8: &nuc.st8,
             act,
-            act_base: self.act_base,
+            act_base: self.front.act_base,
             cmds: &self.cmds,
         };
         live.advance_plateau_rows(&inp, &nuc.single_durs, final_flush);
