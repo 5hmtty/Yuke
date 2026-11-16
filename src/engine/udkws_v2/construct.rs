@@ -33,6 +33,25 @@ pub(super) fn read_marker(model_dir: &str) -> anyhow::Result<TemplateMarker> {
 /// A non-empty enabled set with no overlap is a user-fixable configuration error (recordings never
 /// classified per command, or templates never generated), so it is reported instead of silently
 /// degrading to "no commands".
+/// Upper bound on the expected nucleus count taken from the command's own phrase (commands.json
+/// `phrase` field, syllables counted per character); a missing phrase yields 1, i.e. no merging --
+/// the conservative direction.
+fn phrase_syllable_upper(model_dir: &str, cmd: &str) -> usize {
+    let p = std::path::Path::new(model_dir).join("commands.json");
+    let n = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+        .and_then(|v| v.get("commands").and_then(|c| c.get(cmd)).cloned())
+        .and_then(|c| c.get("phrase").and_then(|x| x.as_str()).map(String::from))
+        .map(|s| {
+            s.split_whitespace()
+                .map(|w| w.chars().count())
+                .sum::<usize>()
+        })
+        .unwrap_or(0);
+    n.max(1)
+}
+
 pub(super) fn select_commands(
     marker: &TemplateMarker,
     enabled: &[String],

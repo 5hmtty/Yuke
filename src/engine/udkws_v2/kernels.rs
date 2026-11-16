@@ -234,6 +234,11 @@ pub(super) fn act_flags_10ms(samples: &[f32], thr_db: f64) -> Vec<bool> {
     energy_db_env(samples).iter().map(|&d| d > thr_db).collect()
 }
 
+/// Relative floor of the template-side activity criterion (dB above the 20th percentile). The live path
+/// uses the adaptive noise floor instead; templates keep this fixed floor so a recording's own loudness
+/// does not move the boundary.
+pub(super) const TPL_REL_FLOOR_DB: f64 = 5.0;
+
 /// The relative criterion itself (pure function, unit-testable): midpoint gate plus a relative floor.
 pub(super) fn act_flags_10ms_rel(samples: &[f32]) -> Vec<bool> {
     let env = energy_db_env(samples);

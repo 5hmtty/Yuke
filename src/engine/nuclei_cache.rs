@@ -2,8 +2,8 @@
 //! to build the syllable-nucleus templates (80 ms row grid); with hundreds of recordings that is seconds
 //! of model inference -- the bulk of startup time.
 
-//! Wiring contract: this module owns all cache logic; udkws_v2.rs only needs three pub(crate) symbols
-//! (classify_recording, build_nuclei_template_for_cmd, write_json_atomic_v2),
+//! Wiring contract: this module owns all cache logic; the engine layer only needs three pub(crate) symbols
+//! (classify_recording and write_json_atomic_v2 from proto_io, build_nuclei_template_for_cmd from templates),
 //! and from_model_dir has exactly one wiring point, the `load_or_build` call.
 
 use anyhow::Context;
@@ -201,7 +201,7 @@ fn write_cache(model_dir: &str, doc: &CacheDoc) -> anyhow::Result<()> {
     crate::udkws_v2::write_json_atomic_v2(&cache_path(model_dir), &json)
 }
 
-/// Syllable-length prior (same expression as the end of build_nuclei_templates: sum/len*0.08 -- floating point is not associative,
+/// Syllable-length prior (same expression as the end of `templates::build_nuclei_templates`: sum/len*0.08 -- floating point is not associative,
 /// so the sum must run in the same order to match the on-the-fly value bit for bit)
 fn prior_from_med_rows(med_rows: &[f64]) -> f64 {
     med_rows.iter().sum::<f64>() / med_rows.len().max(1) as f64 * 0.08
@@ -224,7 +224,7 @@ pub struct NucleiCacheStats {
 /// syllable count and the `multi_nuclei` override are applied afterwards by `construct::plan_templates`.
 pub(crate) struct LoadedTemplates {
     pub per_cmd: Vec<crate::udkws_v2::CommandTemplate>,
-    /// Syllable-length prior (same expression as the tail of build_nuclei_templates, bit for bit)
+    /// Syllable-length prior (same expression as the tail of `templates::build_nuclei_templates`, bit for bit)
     pub prior: f64,
     pub stats: NucleiCacheStats,
 }
@@ -298,7 +298,7 @@ fn entry_is_valid(e: &CmdEntry, fingerprint: &str, out_dim: usize) -> bool {
 
 /// Load syllable-nucleus templates at startup: try the cache first -- a full hit skips encoding; if an invalidation key changed,
 /// only the affected commands are recomputed and the rest come from the cache; the document is written back afterwards with
-/// other commands' entries merged in. `cents`/`prior` match a full on-the-fly build_nuclei_templates bit for bit (same med_rows
+/// other commands' entries merged in. `cents`/`prior` match a full on-the-fly `templates::build_nuclei_templates` bit for bit (same med_rows
 /// order, same prior formula).
 ///
 /// Encoding failure (e.g. a command with no recordings) propagates as Err -- same semantics as the direct path (from_model_dir degrades).
@@ -696,7 +696,7 @@ mod tests {
             vec![3.0, 4.0, 7.25, 2.0],
             vec![3.1, 4.4, 5.9, 6.2, 3.0, 9.75],
         ] {
-            // Same expression as the tail of build_nuclei_templates in udkws_v2.rs
+            // Same expression as the tail of templates::build_nuclei_templates
             let want = med.iter().sum::<f64>() / med.len().max(1) as f64 * 0.08;
             assert_eq!(prior_from_med_rows(&med).to_bits(), want.to_bits());
         }
