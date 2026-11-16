@@ -3827,6 +3827,255 @@ mod tests {
         run_update(&mut r, 44, false, 3, 2);
         assert_eq!(r.prev, Some((10, 18)), "a 1-row run should be dropped");
     }
+
+    // -- M0b gold standard: lock the live causal path (`advance_nuclei_live`) on synthetic state --
+    //
+    // Once the state is seeded, no encoder, template file or audio is involved, so these tests pin the exact
+    // accepted output of the current live implementation by writing `Engine::{cmds, nuc, act_frames}` directly:
+    //   80 ms rows        -> st8.feed_chunk (cosine against the single command centroid at e0)
+    //   10 ms activity    -> act_frames (active frames 32..=184, so a burst starts at a10 = 32)
+    //   10 ms dB envelope -> LiveNuclei::env (the counter is fed from env, smoothed over +-2 frames)
+    // Row layout (cosine, min_conf = 0.6): 0-5 silence (0.00), 6-9 ramp (0.40/0.45/0.50/0.55),
+    // 10-22 plateau (0.85), 23-27 silence. The plateau therefore opens a run at row 10 (burst at row 11)
+    // and closes after the 4th hole row (26). Nuclei are counted from the envelope, then identified on rows
+    // [g0, g1) derived from the peak frame.
+    //
+    // These assertions are the safety net for the M1-M8 extraction of `advance_nuclei_live`: they must stay green.
+
+    /// One synthetic 80 ms row with cosine `cos` against the e0 centroid.
+    fn live_golden_row(cos: f32) -> Vec<f32> {
+        let mut r = vec![0.0f32; 256];
+        r[0] = cos;
+        r[1] = (1.0 - cos * cos).max(0.0).sqrt();
+        r
+    }
+
+    /// Build the envelope from (frames, dB) segments (the caller guarantees 260 frames in total).
+    fn live_golden_env(segments: &[(usize, f64)]) -> Vec<f64> {
+        let mut v = Vec::new();
+        for &(n, db) in segments {
+            v.extend(std::iter::repeat(db).take(n));
+        }
+        v
+    }
+
+    fn live_ref(eng: &Engine) -> &LiveNuclei {
+        match &eng.nuc.as_ref().expect("nuclei state").mode {
+            NucleiMode::Live(l) => l,
+            NucleiMode::Offline(_) => panic!("expected live mode"),
+        }
+    }
+
+    /// Engine with a hand-written live nuclei state: one command ("tap", centroid = e0), `exp_nuclei`
+    /// expected nuclei, no sequence template. All env-adjustable params are pinned so `VIQ_*` variables
+    /// cannot change the golden output.
+    fn live_golden_engine(exp_nuclei: usize, hold_frames: usize) -> Engine {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "viq_v2_live_golden_{}_{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(repo_encoder(), dir.join("encoder-v2-chunk-8.int8.onnx")).unwrap();
+        // No embed_proto_v2.json -> a 0-command engine (nuc = None); the seeded state below replaces it.
+        let mut eng = Engine::from_model_dir(dir.to_str().unwrap(), &[] as &[String]).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            eng.nuc.is_none(),
+            "the empty model dir must not build nuclei state"
+        );
+        let mut centroid = vec![0.0f32; 256];
+        centroid[0] = 1.0;
+        eng.cmds = vec!["tap".to_string()];
+        eng.streaming = true;
+        eng.nuc = Some(NucleiState {
+            p: NucleiParams {
+                // Pinned: NucleiParams::default() reads VIQ_* for these three.
+                refr_pf: 57,
+                ident_back_sec: 0.12,
+                ident_fwd_sec: 0.12,
+                min_conf: 0.6,
+                act_db: -40.0,
+                hold_frames,
+                ..NucleiParams::default()
+            },
+            templates: NucleiTemplates {
+                cents: vec![centroid],
+                char_dur_prior: 0.32,
+                exp_nuclei: vec![exp_nuclei],
+                seq_tmpl: vec![None],
+            },
+            st8: St8Accum::new(),
+            single_durs: Vec::new(),
+            refr_until_pf: 0,
+            mode: NucleiMode::Live(LiveNuclei::new(1)),
+        });
+        eng
+    }
+
+    /// Seed 28 rows (rows 0-15 flushed, 16-27 pending), 260 activity frames and the envelope.
+    fn live_golden_seed(eng: &mut Engine, env: &[f64]) {
+        const FRAMES: usize = 260;
+        assert_eq!(env.len(), FRAMES, "the fixture expects 260 envelope frames");
+        let rows: Vec<Vec<f32>> = (0..28usize)
+            .map(|g| {
+                let c = match g {
+                    0..=5 | 23..=27 => 0.0,
+                    6 => 0.40,
+                    7 => 0.45,
+                    8 => 0.50,
+                    9 => 0.55,
+                    _ => 0.85,
+                };
+                live_golden_row(c)
+            })
+            .collect();
+        eng.act_frames = (0..FRAMES).map(|f| (32..=184).contains(&f)).collect();
+        eng.act_base = 0;
+        let nuc = eng.nuc.as_mut().expect("nuclei state");
+        nuc.st8.feed_chunk(0, rows[..16].to_vec(), FRAMES);
+        // Feeding block 16 flushes rows 0-15 (block k only makes groups < k final).
+        nuc.st8.feed_chunk(16, rows[16..].to_vec(), FRAMES);
+        let live = match &mut nuc.mode {
+            NucleiMode::Live(l) => l,
+            NucleiMode::Offline(_) => unreachable!("seeded live mode"),
+        };
+        live.env.extend_from_slice(env);
+        live.last_act_frame = 184;
+    }
+
+    /// Flush rows 16-27 (block 28 makes them final) as the next incoming chunk would.
+    fn live_golden_flush_rows(eng: &mut Engine) {
+        eng.nuc
+            .as_mut()
+            .expect("nuclei state")
+            .st8
+            .feed_chunk(28, Vec::new(), 260);
+    }
+
+    /// Single nucleus: plateau rows + envelope peak -> one counter emission (held, then released) ->
+    /// identity argmax -> immediate emission (exp_nuclei = 1) -> refractory watermark.
+    #[test]
+    fn live_golden_single_nucleus_exact_accepted() {
+        if !repo_encoder().exists() {
+            println!("skipped (the repository has no encoder under assets/model)");
+            return;
+        }
+        let mut eng = live_golden_engine(1, 25);
+        // Smoothed counter values: rise at ~0.35 s, peak plateau -29 dB at 1.45-1.60 s,
+        // fall at 1.61 s. With hold_frames = 25 the early confirmation (2.4 dB deep) is held
+        // for 25 frames and released at frame 185 -> peak frame 147 is emitted.
+        let env = live_golden_env(&[
+            (35, -62.0),
+            (110, -35.0),
+            (16, -29.0),
+            (20, -35.0),
+            (79, -62.0),
+        ]);
+        live_golden_seed(&mut eng, &env);
+
+        // First advance: rows 0-15 only. The burst opens (a10 = 32) and the counter emits the nucleus,
+        // but its identity window tail (rows 16-19) is not flushed yet -> queued in pending_ident.
+        eng.advance_nuclei_live(false);
+        assert!(
+            eng.accepted.is_empty(),
+            "the identity window tail is not flushed yet"
+        );
+        assert_eq!(
+            live_ref(&eng).pending_ident,
+            vec![(147usize, -29.0f64, 1u64)]
+        );
+        assert!(live_ref(&eng).burst.is_some(), "the burst is still open");
+
+        // Second advance: rows 16-27 flush -> the run closes (row 26), the burst closes (quiet), the
+        // identity window [16, 20) is judged and exp_nuclei = 1 emits immediately.
+        live_golden_flush_rows(&mut eng);
+        eng.advance_nuclei_live(false);
+        assert!(live_ref(&eng).pending_ident.is_empty());
+        assert!(live_ref(&eng).burst.is_none(), "the burst must be closed");
+        assert_eq!(eng.accepted.len(), 1, "accepted={:?}", eng.accepted);
+        let (score, pf, cmd, start, end) = eng.accepted[0];
+        assert_eq!((pf, cmd), (147, 0), "peak frame and command index");
+        assert!((score - 0.85).abs() < 1e-4, "identity score={score}");
+        assert!((start - 1.43f32).abs() < 1e-5, "start={start}");
+        assert!((end - 1.51f32).abs() < 1e-5, "end={end}");
+        assert_eq!(eng.rejected, 0);
+        {
+            let nuc = eng.nuc.as_ref().expect("nuclei state");
+            assert_eq!(nuc.refr_until_pf, 147 + 57, "refractory watermark");
+            assert_eq!(nuc.single_durs.len(), 1, "single-nucleus duration evidence");
+            assert!((nuc.single_durs[0] - 1.52).abs() < 1e-9);
+        }
+
+        // Final flush appends nothing (no rows left, burst already closed).
+        eng.advance_nuclei_live(true);
+        assert_eq!(eng.accepted.len(), 1);
+
+        // accepted -> Trigger mapping (command name, peak frame, score)
+        let ready = eng.take_ready();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].cmd, "tap");
+        assert_eq!(ready[0].t, 147);
+        assert!((ready[0].score - 0.85).abs() < 1e-4);
+    }
+
+    /// Two nuclei in one burst with exp_nuclei = 2 (hold off): both are judged, staged and merged into
+    /// one grouped Accepted (score = max, start = first, end = last).
+    #[test]
+    fn live_golden_two_nuclei_grouped_into_one_accepted() {
+        if !repo_encoder().exists() {
+            println!("skipped (the repository has no encoder under assets/model)");
+            return;
+        }
+        let mut eng = live_golden_engine(2, 0);
+        // Peak plateaus at 0.92-1.10 s (-30 dB) and 1.42-1.59 s (-28 dB), valley -58 dB in between.
+        let env = live_golden_env(&[
+            (35, -62.0),
+            (57, -35.0),
+            (19, -30.0),
+            (18, -58.0),
+            (13, -35.0),
+            (18, -28.0),
+            (21, -35.0),
+            (79, -62.0),
+        ]);
+        live_golden_seed(&mut eng, &env);
+
+        // First advance: both nuclei are counted (frames 94, 144). The first identity window [10, 14) is
+        // available and staged; the second ([16, 20)) waits for its rows.
+        eng.advance_nuclei_live(false);
+        assert!(eng.accepted.is_empty());
+        assert_eq!(
+            live_ref(&eng).pending_ident,
+            vec![(144usize, -28.0f64, 1u64)]
+        );
+        assert!(live_ref(&eng).burst.is_some());
+
+        // Second advance: rows flush, the burst closes, the second nucleus is judged and the two-nucleus
+        // staging run reaches exp_nuclei = 2 -> merged into one Accepted.
+        live_golden_flush_rows(&mut eng);
+        eng.advance_nuclei_live(false);
+        assert_eq!(eng.accepted.len(), 1, "accepted={:?}", eng.accepted);
+        let (score, pf, cmd, start, end) = eng.accepted[0];
+        assert_eq!((pf, cmd), (94, 0));
+        assert!((score - 0.85).abs() < 1e-4, "identity score={score}");
+        assert!((start - 0.90f32).abs() < 1e-5, "start={start}");
+        assert!((end - 1.48f32).abs() < 1e-5, "end={end}");
+        assert_eq!(eng.rejected, 0);
+        {
+            let nuc = eng.nuc.as_ref().expect("nuclei state");
+            assert_eq!(nuc.refr_until_pf, 94 + 57);
+            assert!(
+                nuc.single_durs.is_empty(),
+                "two nuclei are not a single-character duration sample"
+            );
+        }
+
+        eng.advance_nuclei_live(true);
+        assert_eq!(eng.accepted.len(), 1);
+    }
 }
 
 #[cfg(test)]
