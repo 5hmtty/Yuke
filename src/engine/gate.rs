@@ -301,6 +301,160 @@ impl VetoGate {
     }
 }
 
+/// Result of the re-entry policy check. `Allowed` must be followed by `launch`.
+enum MacroRun {
+    /// `interrupted` = an older instance of the same command was cancelled by this trigger.
+    Allowed { interrupted: bool },
+    /// "ignore" policy: the previous instance of this command is still running.
+    IgnoredReentry,
+    /// "concurrent" policy: the global instance cap is reached.
+    RejectedCap,
+}
+
+/// Live macro execution gate: owns the instance registry (one entry per spawned thread, any policy), the
+/// re-entry policy and the bounded UI notice ring. Effects that belong to the trigger output (key_events,
+/// counters, log lines) stay with the caller.
+struct MacroGate {
+    instances: Vec<MacroInstance>,
+    notices: Vec<(String, &'static str)>,
+}
+
+impl MacroGate {
+    fn new() -> Self {
+        MacroGate {
+            instances: Vec::new(),
+            notices: Vec::new(),
+        }
+    }
+
+    /// Live instances (`running` self-clears when the thread ends).
+    fn active(&self) -> usize {
+        self.instances
+            .iter()
+            .filter(|i| i.running.load(std::sync::atomic::Ordering::Relaxed))
+            .count()
+    }
+
+    fn is_running(&self, cmd: &str) -> bool {
+        self.instances
+            .iter()
+            .any(|i| i.cmd == cmd && i.running.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Reclaims finished instances so the cap counts live threads only.
+    fn prune(&mut self) {
+        self.instances
+            .retain(|i| i.running.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Re-entry policy check. Cancels the old instance under "interrupt"; finishes no effects otherwise.
+    fn decide(&mut self, cmd: &str, policy: &str) -> MacroRun {
+        self.prune();
+        match policy {
+            "concurrent" => {
+                if self.active() >= MACRO_MAX_CONCURRENT {
+                    self.notice(cmd, "cap");
+                    MacroRun::RejectedCap
+                } else {
+                    MacroRun::Allowed {
+                        interrupted: false,
+                    }
+                }
+            }
+            "interrupt" => {
+                let interrupted = self.is_running(cmd);
+                self.cancel(cmd);
+                MacroRun::Allowed { interrupted }
+            }
+            _ => {
+                if self.is_running(cmd) {
+                    self.notice(cmd, "reentry");
+                    MacroRun::IgnoredReentry
+                } else {
+                    MacroRun::Allowed {
+                        interrupted: false,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Spawn the execution thread (live) or run inline instantaneously (replay).
+    /// Precondition: `decide` returned `Allowed`.
+    fn launch(
+        &mut self,
+        cmd: &str,
+        actions: &[crate::config::MacroAction],
+        live: bool,
+        emit: bool,
+    ) {
+        if !live {
+            // replay (playback/offline): inline instantaneous execution (no keys, no sleeping) -- deterministic replay takes priority
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let _ = run_macro(actions, false, &never, false);
+            return;
+        }
+        let inst = MacroInstance::new(cmd);
+        let running = inst.running.clone();
+        let cancel = inst.cancel.clone();
+        self.instances.push(inst);
+        let actions_t = actions.to_vec();
+        let name_t = cmd.to_string();
+        let running_thread = running.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("macro-{name_t}"))
+            .spawn(move || {
+                let rep = run_macro(&actions_t, emit, &cancel, true);
+                if rep.cancelled {
+                    eprintln!(
+                        "[macro] {name_t} cancelled; released in reverse: {:?}",
+                        rep.released
+                    );
+                }
+                running_thread.store(false, std::sync::atomic::Ordering::Relaxed);
+            });
+        if let Err(e) = spawned {
+            // The thread never started: clear the flag so the instance is reclaimed on the next decide().
+            running.store(false, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[macro] failed to spawn the execution thread for {cmd} ({e}); the macro did not run"
+            );
+        }
+    }
+
+    /// Cancel one command's instances (UI delete-command path and mutex-peer release).
+    fn cancel(&mut self, cmd: &str) {
+        for inst in self.instances.iter() {
+            if inst.cmd == cmd {
+                inst.cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.instances.retain(|inst| inst.cmd != cmd);
+    }
+
+    /// Cancel every running instance (stop recognition / engine reload / Drop backstop).
+    fn cancel_all(&mut self) {
+        for inst in self.instances.drain(..) {
+            inst.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn drain_notices(&mut self) -> Vec<(String, &'static str)> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// Bounded notice ring (a stuck macro must not grow it without limit).
+    fn notice(&mut self, cmd: &str, kind: &'static str) {
+        self.notices.push((cmd.to_string(), kind));
+        if self.notices.len() > 32 {
+            let excess = self.notices.len() - 32;
+            self.notices.drain(..excess);
+        }
+    }
+}
+
 pub struct LiveProcessor {
     command_to_key: HashMap<String, String>,
     judge_report: Vec<String>,
@@ -347,13 +501,10 @@ pub struct LiveProcessor {
 
     command_to_macro: HashMap<String, Vec<crate::config::MacroAction>>,
     command_to_reentry: HashMap<String, String>,
-    macro_tokens: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    macro_running: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     diag_heartbeat: std::time::Instant,
     mute_beep_last: HashMap<String, i64>,
-    macro_instances: Vec<MacroInstance>,
-    macro_active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    macro_notices: Vec<(String, &'static str)>,
+    /// Live macro instances, re-entry policy and UI notices (see `MacroGate`).
+    macro_gate: MacroGate,
     live_streaming: bool,
 }
 
@@ -369,6 +520,17 @@ struct MacroInstance {
     cmd: String,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl MacroInstance {
+    /// A freshly launched instance is running by definition; an spawn failure clears the flag in `launch`.
+    fn new(cmd: &str) -> Self {
+        MacroInstance {
+            cmd: cmd.to_string(),
+            running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
 }
 
 pub(crate) const MACRO_MAX_CONCURRENT: usize = 4;
@@ -617,12 +779,8 @@ impl LiveProcessor {
             diag_heartbeat: std::time::Instant::now(),
             command_to_macro,
             command_to_reentry,
-            macro_tokens: HashMap::new(),
-            macro_running: HashMap::new(),
             mute_beep_last: HashMap::new(),
-            macro_instances: Vec::new(),
-            macro_active: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            macro_notices: Vec::new(),
+            macro_gate: MacroGate::new(),
             live_streaming: true,
         }
     }
@@ -735,16 +893,8 @@ impl LiveProcessor {
                     "[mutex] frame={frame} cmd={cmd} -> releasing held key {held} of mutex command {p}"
                 ));
             }
-            // 2) a macro is running -> cancel (live instance: a hit in either the per-command table or the concurrent registry)
-            let running =
-                self.macro_running
-                    .get(&p)
-                    .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-                    .unwrap_or(false)
-                    || self.macro_instances.iter().any(|i| {
-                        i.cmd == p && i.running.load(std::sync::atomic::Ordering::Relaxed)
-                    });
-            if running {
+            // 2) a macro is running -> cancel
+            if self.macro_gate.is_running(&p) {
                 self.cancel_macro(&p);
                 self.push_debug(format!(
                     "[mutex] frame={frame} cmd={cmd} -> cancelling the running macro of mutex command {p}"
@@ -753,60 +903,35 @@ impl LiveProcessor {
         }
     }
 
-    /// Cancels every running macro (sets the cancel token and clears the tables; execution threads exit at their next
-    /// <=50 ms wait step and release their own down stacks in reverse order). Called on: stop recognition / engine reload / Drop backstop.
+    /// Cancels every running macro (cancel tokens set; execution threads exit at their next <=50 ms wait step
+    /// and release their own down stacks in reverse order). Called on: stop recognition / engine reload / Drop backstop.
     /// A reload is a stop-recognition-level reset: macros cancelled, all toggles released (design boundaries 1 and 3).
-    /// Instances under the concurrent policy (not in the per-command table) are cancelled one by one and the registry is cleared;
-    /// macro_active is not reset here -- each finishing thread does exactly one fetch_sub, so it returns to zero naturally.
     pub fn cancel_all_macros(&mut self) {
-        for (_, tok) in self.macro_tokens.drain() {
-            tok.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.macro_running.clear();
-        for inst in self.macro_instances.drain(..) {
-            inst.cancel
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.macro_gate.cancel_all();
     }
 
     /// Cancels the running macros of a single command (including all concurrent-policy instances of it).
     /// Called when the UI deletes a command (alongside boundary 2).
     pub fn cancel_macro(&mut self, cmd: &str) {
-        if let Some(tok) = self.macro_tokens.remove(cmd) {
-            tok.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.macro_running.remove(cmd);
-        for inst in self.macro_instances.iter() {
-            if inst.cmd == cmd {
-                inst.cancel
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        self.macro_instances.retain(|inst| inst.cmd != cmd);
+        self.macro_gate.cancel(cmd);
     }
 
     /// Drains pending macro notices ((command id, kind) pairs; the UI calls this every frame -> status bar
     /// and log. Kinds: "reentry" = re-entry ignored / "cap" = concurrent instance limit reached).
     pub fn drain_macro_notices(&mut self) -> Vec<(String, &'static str)> {
-        std::mem::take(&mut self.macro_notices)
+        self.macro_gate.drain_notices()
     }
 
-    /// Whether a command's macro is running (tests and diagnostics). Concurrent-policy instances are not in the
-    /// per-command table and are invisible here (tests rely on the macro_active count instead).
-    #[cfg(test)]
+    /// Whether a command's macro is running (tests and diagnostics).
     #[cfg(test)]
     pub fn macro_is_running(&self, cmd: &str) -> bool {
-        self.macro_running
-            .get(cmd)
-            .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-            .unwrap_or(false)
+        self.macro_gate.is_running(cmd)
     }
 
     /// Number of active macro instances globally (the concurrent cap criterion; tests and diagnostics)
     #[cfg(test)]
-    #[cfg(test)]
     pub fn macro_active_count(&self) -> usize {
-        self.macro_active.load(std::sync::atomic::Ordering::Relaxed)
+        self.macro_gate.active()
     }
 
     /// Silence beyond the threshold -> clear gating state (the encoder cache keeps its continuity)
@@ -1124,68 +1249,27 @@ impl LiveProcessor {
                     let policy = crate::config::normalize_macro_reentry(
                         self.command_to_reentry.get(&tg.cmd).map(String::as_str),
                     );
-                    let running_now = self
-                        .macro_running
-                        .get(&tg.cmd)
-                        .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-                        .unwrap_or(false);
-                    match policy {
-                        "concurrent" => {
-                            // Global concurrency cap: first reclaim dead entries (keeping instances with running=true),
-                            // then compare the active count against the cap (over the cap is treated as ignored)
-                            self.macro_instances.retain(|inst| {
-                                inst.running.load(std::sync::atomic::Ordering::Relaxed)
-                            });
-                            if self.macro_active.load(std::sync::atomic::Ordering::Relaxed)
-                                >= MACRO_MAX_CONCURRENT
-                            {
-                                self.macro_notices.push((tg.cmd.clone(), "cap"));
-                                if self.macro_notices.len() > 32 {
-                                    let excess = self.macro_notices.len() - 32;
-                                    self.macro_notices.drain(..excess);
-                                }
-                                self.push_debug(format!(
-                                    "[macro] frame={} cmd={} ignored, concurrency cap reached (active instances >= {MACRO_MAX_CONCURRENT})",
-                                    frame, tg.cmd));
-                                continue;
-                            }
+                    let interrupted = match self.macro_gate.decide(&tg.cmd, policy) {
+                        MacroRun::Allowed { interrupted } => interrupted,
+                        MacroRun::IgnoredReentry => {
+                            self.push_debug(format!(
+                                "[macro] frame={} cmd={} re-entry ignored (the previous instance is still running)",
+                                frame, tg.cmd
+                            ));
+                            continue;
                         }
-                        "interrupt" => {
-                            if running_now {
-                                if let Some(tok) = self.macro_tokens.get(&tg.cmd) {
-                                    tok.store(true, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                self.push_debug(format!(
-                                    "[macro] frame={} cmd={} interrupting the old instance (it releases its held keys in reverse order)",
-                                    frame, tg.cmd
-                                ));
-                            }
-                            // Unconditionally install a fresh token and flag: old instances keep writing to their old Arc without interference,
-                            // and the new instance's cancel.store(false) cannot revive an old thread still holding the old token
-                            self.macro_running.insert(
-                                tg.cmd.clone(),
-                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                            );
-                            self.macro_tokens.insert(
-                                tg.cmd.clone(),
-                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                            );
+                        MacroRun::RejectedCap => {
+                            self.push_debug(format!(
+                                "[macro] frame={} cmd={} ignored, concurrency cap reached (active instances >= {MACRO_MAX_CONCURRENT})",
+                                frame, tg.cmd));
+                            continue;
                         }
-                        _ => {
-                            // ignore (default): a new trigger while the previous instance is running is ignored
-                            if running_now {
-                                self.macro_notices.push((tg.cmd.clone(), "reentry"));
-                                if self.macro_notices.len() > 32 {
-                                    let excess = self.macro_notices.len() - 32;
-                                    self.macro_notices.drain(..excess);
-                                }
-                                self.push_debug(format!(
-                                    "[macro] frame={} cmd={} re-entry ignored (the previous instance is still running)",
-                                    frame, tg.cmd
-                                ));
-                                continue;
-                            }
-                        }
+                    };
+                    if interrupted {
+                        self.push_debug(format!(
+                            "[macro] frame={} cmd={} interrupting the old instance (it releases its held keys in reverse order)",
+                            frame, tg.cmd
+                        ));
                     }
                     self.release_mutex_peers(&tg.cmd, frame);
                     let actions = self
@@ -1201,75 +1285,8 @@ impl LiveProcessor {
                         tg.cmd.clone(),
                         tg.score,
                     ));
-                    if self.live_streaming {
-                        let (running, cancel) = if policy == "concurrent" {
-                            let inst = MacroInstance {
-                                cmd: tg.cmd.clone(),
-                                running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                                    false,
-                                )),
-                                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                                    false,
-                                )),
-                            };
-                            let (r, c) = (inst.running.clone(), inst.cancel.clone());
-                            self.macro_instances.push(inst);
-                            (r, c)
-                        } else {
-                            let r = self
-                                .macro_running
-                                .entry(tg.cmd.clone())
-                                .or_insert_with(|| {
-                                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
-                                })
-                                .clone();
-                            let c = self
-                                .macro_tokens
-                                .entry(tg.cmd.clone())
-                                .or_insert_with(|| {
-                                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
-                                })
-                                .clone();
-                            (r, c)
-                        };
-                        running.store(true, std::sync::atomic::Ordering::Relaxed);
-                        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-                        // Global active-instance count: incremented before spawn, decremented when the thread finishes (rolled back if spawn fails)
-                        self.macro_active
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let emit = self.emit_keys;
-                        let running_thread = running.clone();
-                        let active_counter = self.macro_active.clone();
-                        // The thread owns copies of the action list and command name (actions are still needed on the inline replay path)
-                        let actions_t = actions.clone();
-                        let name_t = tg.cmd.clone();
-                        let spawned = std::thread::Builder::new()
-                            .name(format!("macro-{name_t}"))
-                            .spawn(move || {
-                                let rep = run_macro(&actions_t, emit, &cancel, true);
-                                if rep.cancelled {
-                                    eprintln!(
-                                        "[macro] {name_t} cancelled; released in reverse: {:?}",
-                                        rep.released
-                                    );
-                                }
-                                running_thread.store(false, std::sync::atomic::Ordering::Relaxed);
-                                active_counter.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                            });
-                        if let Err(e) = spawned {
-                            running.store(false, std::sync::atomic::Ordering::Relaxed);
-                            self.macro_active
-                                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                            eprintln!(
-                                "[macro] failed to spawn the execution thread for {} ({e}); the macro did not run",
-                                tg.cmd
-                            );
-                        }
-                    } else {
-                        // replay (playback/offline): inline instantaneous execution (no keys, no sleeping) -- deterministic replay takes priority
-                        let never = std::sync::atomic::AtomicBool::new(false);
-                        let _ = run_macro(&actions, false, &never, false);
-                    }
+                    self.macro_gate
+                        .launch(&tg.cmd, &actions, self.live_streaming, self.emit_keys);
                     self.last_key.clear(); // For a macro command the "key" is the whole sequence (the key field is intentionally empty)
                     self.push_debug(format!(
                         "[key] frame={} cmd={} macro with {} actions src=engine",
@@ -1758,6 +1775,41 @@ mod tests {
         proc
     }
 
+    /// Two macro commands (alpha/beta) with a long wait, live thread mode, default re-entry policy.
+    /// Used by the cancel-by-command test: cancelling one command must not touch the other.
+    fn make_two_macro_proc(wait_ms: u64) -> LiveProcessor {
+        let macro_v = serde_json::json!([
+            {"action": "down", "key": "B"},
+            {"action": "wait", "ms": wait_ms},
+            {"action": "up", "key": "B"},
+        ]);
+        let raw = serde_json::json!({
+            "commands": {
+                "alpha": {"key": "K1", "mode": "macro", "macro": macro_v.clone()},
+                "beta": {"key": "K2", "mode": "macro", "macro": macro_v},
+            },
+        });
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "viq_gate2_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("commands.json");
+        std::fs::write(&cfg_path, raw.to_string()).unwrap();
+        let cfg = CommandConfig::load(cfg_path.to_str().unwrap()).unwrap();
+        let mut proc = LiveProcessor::new(
+            cfg,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            None,
+        );
+        proc.set_replay_mode();
+        proc.live_streaming = true;
+        proc
+    }
+
     fn make_macro_proc(streaming: bool) -> LiveProcessor {
         make_macro_proc_with("", streaming, 400)
     }
@@ -1837,7 +1889,7 @@ mod tests {
             "re-entry must not advance the count"
         );
         assert_eq!(
-            proc.macro_notices.len(),
+            proc.macro_gate.notices.len(),
             1,
             "re-entry must raise one UI notice"
         );
@@ -1860,7 +1912,7 @@ mod tests {
         );
         assert_eq!(proc.keypress_count, 2);
         assert_eq!(
-            proc.macro_notices.len(),
+            proc.macro_gate.notices.len(),
             1,
             "a non-re-entry trigger must not add a notice"
         );
@@ -1902,6 +1954,28 @@ mod tests {
         assert!(!proc.macro_is_running("alpha"), "replay spawns no thread");
     }
 
+    /// Cancel by command (the UI's delete-command path): only that command's instances stop.
+    #[test]
+    fn macro_cancel_one_command_leaves_the_other_running() {
+        let mut proc = make_two_macro_proc(8000);
+        proc.emit_v2_triggers(vec![v2_trig(1.0, "alpha"), v2_trig(1.1, "beta")]);
+        assert_eq!(proc.key_events.len(), 2, "both commands must record an event");
+        assert!(
+            proc.macro_is_running("alpha") && proc.macro_is_running("beta"),
+            "both macros must be running before the cancel"
+        );
+        proc.cancel_macro("alpha");
+        assert!(
+            !proc.macro_is_running("alpha"),
+            "cancel_macro must stop that command's instances"
+        );
+        assert!(
+            proc.macro_is_running("beta"),
+            "cancel_macro must not touch other commands"
+        );
+        proc.cancel_all_macros();
+    }
+
     #[test]
     fn macro_concurrent_policy_spawns_parallel_with_global_cap() {
         let mut proc = make_macro_proc_with("concurrent", true, 8000);
@@ -1920,7 +1994,7 @@ mod tests {
             4,
             "four instances must stay alive concurrently"
         );
-        assert!(proc.macro_notices.is_empty(), "no notice below the cap");
+        assert!(proc.macro_gate.notices.is_empty(), "no notice below the cap");
         // Fifth trigger: the global cap is reached -> treated as ignored (no event, no count, one notice)
         proc.emit_v2_triggers(vec![v2_trig(2.0, "alpha")]);
         assert_eq!(
@@ -1933,12 +2007,12 @@ mod tests {
             "a trigger over the cap must not advance the count"
         );
         assert_eq!(
-            proc.macro_notices.len(),
+            proc.macro_gate.notices.len(),
             1,
             "reaching the cap must raise one notice"
         );
         assert_eq!(
-            proc.macro_notices[0].1, "cap",
+            proc.macro_gate.notices[0].1, "cap",
             "the notice kind must be the concurrency cap"
         );
         assert_eq!(
@@ -1981,7 +2055,7 @@ mod tests {
             "an interrupt-policy trigger advances the count normally"
         );
         assert!(
-            proc.macro_notices.is_empty(),
+            proc.macro_gate.notices.is_empty(),
             "interrupt raises no ignore or cap notice"
         );
         // The old instance is cancelled (exits within 50 ms) -> the active count converges to 1 (the new instance is still in its 400 ms wait)
