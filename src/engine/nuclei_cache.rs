@@ -218,14 +218,47 @@ pub struct NucleiCacheStats {
     pub rebuilt_names: Vec<String>,
 }
 
+/// Templates for one command set, aligned with `cmds` and with `stats` describing how they were obtained.
+pub(crate) struct LoadedTemplates {
+    pub cents: Vec<Vec<f32>>,
+    /// Syllable-length prior (same expression as the tail of build_nuclei_templates, bit for bit)
+    pub prior: f64,
+    pub med_rows: Vec<f64>,
+    pub seqs: Vec<crate::udkws_v2::CmdSeqTemplate>,
+    /// Template-derived expected nucleus count (median across recordings; >= 1).
+    /// Note: this is what the *template* says, not the value the engine runs with -- the phrase
+    /// syllable count and `multi_nuclei` are applied on top by `construct::plan_templates`.
+    pub exps: Vec<usize>,
+    pub stats: NucleiCacheStats,
+}
+
+/// Whether a cached entry can be used as-is. Each clause is an invalidation rule; the `exp_nuclei` /
+/// `seq_bits` pair is checked in both directions so a half-stale document cannot match.
+fn entry_is_valid(e: &CmdEntry, fingerprint: &str, out_dim: usize) -> bool {
+    e.rec_fingerprint == fingerprint
+        && e.centroid_bits.len() == out_dim
+        && e.centroid_bits.iter().all(|&b| f32::from_bits(b).is_finite())
+        // med_rows is always >= 3.0 (median_of.max(3.0)); a missing field defaults to 0 and is rejected
+        && f64::from_bits(e.med_rows_bits) >= 3.0
+        // Sequence-template v2 fields: expected nuclei >= 1; sequence entries are checked for dimension
+        // and finiteness; consistency: n == 1 <=> no sequence (single-character commands never build one)
+        && e.exp_nuclei >= 1
+        && ((e.exp_nuclei < 2 && e.seq_bits.is_empty())
+            || (e.exp_nuclei >= 2 && !e.seq_bits.is_empty()))
+        && e.seq_bits.iter().all(|r| {
+            !r.is_empty()
+                && r.iter().all(|c| {
+                    c.len() == out_dim && c.iter().all(|&b| f32::from_bits(b).is_finite())
+                })
+        })
+}
+
 /// Load syllable-nucleus templates at startup: try the cache first -- a full hit skips encoding; if an invalidation key changed,
 /// only the affected commands are recomputed and the rest come from the cache; the document is written back afterwards with
-/// other commands' entries merged in. Returns (cents, prior, med_rows, seq_recs, exp_nuclei, stats); cents/prior match a full
-/// on-the-fly build_nuclei_templates bit for bit (same med_rows order, same prior formula); seq_recs/exp_nuclei carry the
-/// sequence templates (old caches are invalidated and rebuilt naturally).
-
+/// other commands' entries merged in. `cents`/`prior` match a full on-the-fly build_nuclei_templates bit for bit (same med_rows
+/// order, same prior formula).
+///
 /// Encoding failure (e.g. a command with no recordings) propagates as Err -- same semantics as the direct path (from_model_dir degrades).
-#[allow(clippy::type_complexity)]
 pub(crate) fn load_or_build(
     enc: &mut crate::udkws_v2::Encoder256,
     cr_dir: &std::path::Path,
@@ -233,14 +266,7 @@ pub(crate) fn load_or_build(
     model_dir: &str,
     k: usize,
     gate: f64,
-) -> anyhow::Result<(
-    Vec<Vec<f32>>,
-    f64,
-    Vec<f64>,
-    Vec<crate::udkws_v2::CmdSeqTemplate>,
-    Vec<usize>,
-    NucleiCacheStats,
-)> {
+) -> anyhow::Result<LoadedTemplates> {
     let t0 = std::time::Instant::now();
     let enc_md5 = enc.src_md5.clone();
     let fps = fingerprints_for(cr_dir, cmds, cmds)?;
@@ -261,26 +287,12 @@ pub(crate) fn load_or_build(
         ..Default::default()
     };
     for cmd in cmds {
+        let fp = fps.get(cmd).map(String::as_str).unwrap_or("");
         let hit = structural_ok
-            && doc.commands.get(cmd).is_some_and(|e| {
-                e.rec_fingerprint == fps.get(cmd).map(String::as_str).unwrap_or("")
-                    && e.centroid_bits.len() == enc.out_dim
-                    && e.centroid_bits.iter().all(|&b| f32::from_bits(b).is_finite())
-                    // med_rows is always >= 3.0 (median_of.max(3.0)); a missing field defaults to 0 and is rejected
-                    && f64::from_bits(e.med_rows_bits) >= 3.0
-                    // Sequence-template v2 fields: expected nuclei >= 1; sequence entries are checked for dimension and finiteness;
-                    // consistency: n == 1 <=> no sequence (single-character commands never build one, so a half-stale document cannot match)
-                    && e.exp_nuclei >= 1
-                    && ((e.exp_nuclei < 2 && e.seq_bits.is_empty())
-                        || (e.exp_nuclei >= 2 && !e.seq_bits.is_empty()))
-                    && e.seq_bits.iter().all(|r| {
-                        !r.is_empty()
-                            && r.iter().all(|c| {
-                                c.len() == enc.out_dim
-                                    && c.iter().all(|&b| f32::from_bits(b).is_finite())
-                            })
-                    })
-            });
+            && doc
+                .commands
+                .get(cmd)
+                .is_some_and(|e| entry_is_valid(e, fp, enc.out_dim));
         if hit {
             let e = &doc.commands[cmd.as_str()];
             cents.push(e.centroid_bits.iter().map(|&b| f32::from_bits(b)).collect());
@@ -331,38 +343,62 @@ pub(crate) fn load_or_build(
             cmds.len()
         );
     }
-    if stats.rebuilt_cmds > 0 || !structural_ok {
-        if !structural_ok {
-            doc.commands.clear();
-        }
-        for (i, cmd) in cmds.iter().enumerate() {
-            doc.commands.insert(
-                cmd.clone(),
-                CmdEntry {
-                    rec_fingerprint: fps.get(cmd).cloned().unwrap_or_default(),
-                    centroid_bits: cents[i].iter().map(|x| x.to_bits()).collect(),
-                    med_rows_bits: med_rows[i].to_bits(),
-                    seq_bits: seqs[i]
-                        .recs
-                        .iter()
-                        .map(|r| {
-                            r.iter()
-                                .map(|c| c.iter().map(|x| x.to_bits()).collect())
-                                .collect()
-                        })
-                        .collect(),
-                    exp_nuclei: exps[i],
-                },
-            );
-        }
-        doc.version = cache_version();
-        doc.k = k;
-        doc.encoder_md5 = enc_md5;
+    let loaded = LoadedTemplates {
+        cents,
+        prior,
+        med_rows,
+        seqs,
+        exps,
+        stats,
+    };
+    if loaded.stats.rebuilt_cmds > 0 || !structural_ok {
+        merge_into_cache(&mut doc, cmds, &fps, &loaded, &enc_md5, k, structural_ok);
         if let Err(e) = write_cache(model_dir, &doc) {
             eprintln!("[engine][WARN] failed to write the syllable-nucleus template cache (recomputed on the next start): {e:#}");
         }
     }
-    Ok((cents, prior, med_rows, seqs, exps, stats))
+    Ok(loaded)
+}
+
+/// Write the freshly computed commands back into the document, keeping the other commands' entries
+/// (a partial rebuild must not drop the rest of the cache). A structurally invalid document is
+/// discarded wholesale first: its other entries were built under a different encoder / k / cache
+/// version, and mixing them with the new ones would let an unrecomputed command match stale centroids.
+fn merge_into_cache(
+    doc: &mut CacheDoc,
+    cmds: &[String],
+    fps: &HashMap<String, String>,
+    loaded: &LoadedTemplates,
+    enc_md5: &str,
+    k: usize,
+    structural_ok: bool,
+) {
+    if !structural_ok {
+        doc.commands.clear();
+    }
+    for (i, cmd) in cmds.iter().enumerate() {
+        doc.commands.insert(
+            cmd.clone(),
+            CmdEntry {
+                rec_fingerprint: fps.get(cmd).cloned().unwrap_or_default(),
+                centroid_bits: loaded.cents[i].iter().map(|x| x.to_bits()).collect(),
+                med_rows_bits: loaded.med_rows[i].to_bits(),
+                seq_bits: loaded.seqs[i]
+                    .recs
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(|c| c.iter().map(|x| x.to_bits()).collect())
+                            .collect()
+                    })
+                    .collect(),
+                exp_nuclei: loaded.exps[i],
+            },
+        );
+    }
+    doc.version = cache_version();
+    doc.k = k;
+    doc.encoder_md5 = enc_md5.to_string();
 }
 
 // Generation writes: gen_embed_proto / gen_embed_proto_single
@@ -516,6 +552,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    // -- Cache entry validity --
+
+    /// One valid cached entry: 2-dim centroid, med_rows 10, `exp` nuclei and the given sequence rows.
+    fn entry_with(exp: usize, seq_rows: &[usize]) -> CmdEntry {
+        CmdEntry {
+            rec_fingerprint: "fp".into(),
+            centroid_bits: vec![0.5f32.to_bits(), (-0.5f32).to_bits()],
+            med_rows_bits: 10.0f64.to_bits(),
+            seq_bits: seq_rows
+                .iter()
+                .map(|&n| vec![vec![0.25f32.to_bits(); 2]; n])
+                .collect(),
+            exp_nuclei: exp,
+        }
+    }
+
+    /// Every clause of `entry_is_valid` is an invalidation rule: a cache hit must be refused when any of
+    /// them is violated, and the `exp_nuclei` / `seq_bits` pair is checked in both directions.
+    #[test]
+    fn cache_entry_validity_rejects_every_stale_shape() {
+        let dim = 2;
+        let cases: Vec<(&str, CmdEntry, bool)> = vec![
+            ("single nucleus, no sequence", entry_with(1, &[]), true),
+            ("two nuclei, one sequence row", entry_with(2, &[1]), true),
+            (
+                "fingerprint changed",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.rec_fingerprint = "other".into();
+                    e
+                },
+                false,
+            ),
+            (
+                "centroid dimension mismatch",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.centroid_bits.pop();
+                    e
+                },
+                false,
+            ),
+            (
+                "non-finite centroid",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.centroid_bits[0] = f32::NAN.to_bits();
+                    e
+                },
+                false,
+            ),
+            (
+                "med_rows below the floor (missing field defaults to 0)",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.med_rows_bits = 0.0f64.to_bits();
+                    e
+                },
+                false,
+            ),
+            ("zero expected nuclei", entry_with(0, &[]), false),
+            (
+                "multi-nucleus without a sequence",
+                entry_with(2, &[]),
+                false,
+            ),
+            ("single nucleus with a sequence", entry_with(1, &[1]), false),
+            (
+                "sequence row of the wrong dimension",
+                {
+                    let mut e = entry_with(2, &[1]);
+                    e.seq_bits[0][0].pop();
+                    e
+                },
+                false,
+            ),
+            (
+                "sequence row with no characters",
+                entry_with(2, &[0]),
+                false,
+            ),
+        ];
+        for (label, e, want) in cases {
+            assert_eq!(entry_is_valid(&e, "fp", dim), want, "{label}");
+        }
     }
 
     // -- Pure logic --

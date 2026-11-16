@@ -94,15 +94,15 @@ pub(super) fn build_nuclei_state(
         .collect();
     let built = crate::nuclei_cache::load_or_build(enc, &cr_dir, cmds, model_dir, p.k, p.act_db);
     enc.reset_state();
-    let (cents, prior, _med_rows, seqs, exps, _stats) = built.with_context(|| {
+    let loaded = built.with_context(|| {
         format!("failed to build the syllable-nucleus templates (model_dir={model_dir})")
     })?;
-    let plan = plan_templates(&phrase_cap, &multi_ov, &exps, seqs);
+    let plan = plan_templates(&phrase_cap, &multi_ov, &loaded.exps, loaded.seqs);
     let state = NucleiState {
         p: NucleiParams::from_v2(p),
         templates: NucleiTemplates {
-            cents,
-            char_dur_prior: prior,
+            cents: loaded.cents,
+            char_dur_prior: loaded.prior,
             exp_nuclei: plan.exp_nuclei,
             seq_tmpl: plan.seq,
         },
