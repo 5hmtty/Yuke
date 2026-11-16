@@ -31,53 +31,304 @@ fn longest_speech_run(probs: &[f32], thr: f32, max_gap: usize) -> usize {
     best
 }
 
+/// One audio block's metering result (captured before the counters advance, for logging).
+struct MeterFrame {
+    rms: f32,
+    block_ms: u64,
+    speaking: bool,
+}
+
+/// UI/diagnostic level metering: volume, speech indication and the absolute block/frame clocks.
+struct InputMeter {
+    speech_energy_threshold: f32,
+    is_speaking: bool,
+    rms_ema: f32,
+    last_volume: f32,
+    last_audible_frame: i64,
+    global_frame: i64,
+    block_counter: u64,
+}
+
+impl InputMeter {
+    fn new(speech_energy_threshold: f32) -> Self {
+        InputMeter {
+            speech_energy_threshold,
+            is_speaking: false,
+            rms_ema: 0.0,
+            last_volume: 0.0,
+            last_audible_frame: -1,
+            global_frame: 0,
+            block_counter: 0,
+        }
+    }
+
+    fn observe(&mut self, samples: &[f32]) -> MeterFrame {
+        let mut frame = MeterFrame {
+            rms: 0.0,
+            block_ms: self.block_counter,
+            speaking: self.is_speaking,
+        };
+        if samples.is_empty() {
+            return frame;
+        }
+        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+        self.last_volume = rms;
+        if rms > AUDIBLE_RMS_THRESHOLD {
+            self.last_audible_frame = self.global_frame;
+        }
+        self.is_speech(rms);
+        self.global_frame += (samples.len() / 160) as i64;
+        self.block_counter += (samples.len() as u64) * 1000 / TARGET_SAMPLE_RATE as u64;
+        frame.rms = rms;
+        frame.speaking = self.is_speaking;
+        frame
+    }
+
+    fn is_speech(&mut self, rms: f32) {
+        let alpha = 0.3f32;
+        self.rms_ema = alpha * rms + (1.0 - alpha) * self.rms_ema;
+        self.is_speaking = self.rms_ema > self.speech_energy_threshold;
+    }
+
+    fn frames_since_audible(&self) -> Option<i64> {
+        if self.last_audible_frame < 0 {
+            None
+        } else {
+            Some(self.global_frame - self.last_audible_frame)
+        }
+    }
+}
+
+/// Fixed-block pacing: accumulates 16 kHz samples and advances one hop at a time.
+struct BlockClock {
+    chunk_frames: usize,
+    hop_frames: usize,
+    audio_buffer: Vec<f32>,
+    consumed_frames: usize,
+}
+
+impl BlockClock {
+    fn new(chunk_frames: usize, hop_frames: usize) -> Self {
+        BlockClock {
+            chunk_frames,
+            hop_frames,
+            audio_buffer: Vec::new(),
+            consumed_frames: 0,
+        }
+    }
+
+    fn push(&mut self, samples: &[f32]) {
+        self.audio_buffer.extend_from_slice(samples);
+    }
+
+    /// Advance one hop when a full encoder block is available; trim the consumed head.
+    fn try_advance(&mut self) -> bool {
+        let last_frame = self.consumed_frames + self.chunk_frames - 1;
+        let needed = last_frame * HOP_LEN + FRAME_LEN;
+        if self.audio_buffer.len() < needed {
+            return false;
+        }
+        self.consumed_frames += self.hop_frames;
+        if self.consumed_frames >= self.hop_frames * 4 {
+            let keep_frame = self.consumed_frames - self.hop_frames * 3;
+            let keep_sample = keep_frame * HOP_LEN;
+            self.audio_buffer
+                .drain(..keep_sample.min(self.audio_buffer.len()));
+            self.consumed_frames -= keep_frame;
+        }
+        true
+    }
+
+    fn hop_frames(&self) -> usize {
+        self.hop_frames
+    }
+
+    fn hop_seconds(&self) -> f64 {
+        self.hop_frames as f64 / 100.0
+    }
+}
+
+/// Trigger-window veto: Silero VAD (non-speech) and voiceprint (not the enrolled speaker), chained.
+struct VetoGate {
+    vad_gate: bool,
+    sv_gate: bool,
+    sv_threshold: f32,
+    vad_threshold: f32,
+    vad: Option<crate::silero::SileroVad>,
+    sv: Option<crate::sv::SvGate>,
+    veto_ring: Vec<f32>, // 16 kHz audio ring (<=2 s) read by the veto checks
+    ring_base_sec: f64,  // Stream time in seconds of veto_ring[0]
+}
+
+impl VetoGate {
+    fn from_env() -> Self {
+        VetoGate {
+            vad_gate: std::env::var("VIQ_VAD_GATE")
+                .map(|v| v == "1")
+                .unwrap_or(false),
+            sv_gate: std::env::var("VIQ_SV_GATE")
+                .map(|v| v == "1")
+                .unwrap_or(false),
+            sv_threshold: std::env::var("VIQ_SV_GATE_THR")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.35),
+            vad_threshold: 0.5,
+            vad: None,
+            sv: None,
+            veto_ring: Vec::new(),
+            ring_base_sec: 0.0,
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.vad_gate || self.sv_gate
+    }
+
+    fn observe(&mut self, samples: &[f32]) {
+        if !self.active() {
+            return;
+        }
+        self.veto_ring.extend_from_slice(samples);
+        const RING_CAP: usize = 48000;
+        if self.veto_ring.len() > RING_CAP {
+            let over = self.veto_ring.len() - RING_CAP;
+            self.veto_ring.drain(..over);
+            self.ring_base_sec += over as f64 / 16000.0;
+        }
+    }
+
+    #[cfg(test)]
+    fn disable(&mut self) {
+        self.vad_gate = false;
+        self.sv_gate = false;
+    }
+
+    /// Load the optional veto models; returns debug lines for the caller's log.
+    fn init(&mut self, model_dir: &str) -> Vec<String> {
+        let mut msgs = Vec::new();
+        let assets = crate::exe_dir()
+            .map(|d| d.join("assets"))
+            .unwrap_or_else(|| std::path::PathBuf::from("assets"));
+        if self.vad_gate {
+            match crate::silero::SileroVad::load(&assets.join("silero_vad.onnx"), 16000) {
+                Ok(v) => {
+                    self.vad = Some(v);
+                    msgs.push(
+                        "[veto] Silero VAD loaded (non-speech triggers will be blocked)".into(),
+                    );
+                }
+                Err(e) => {
+                    self.vad_gate = false;
+                    eprintln!("[veto] failed to load Silero VAD; disabled: {e:#}");
+                    msgs.push(format!("[veto] failed to load Silero VAD; disabled: {e:#}"));
+                }
+            }
+        }
+        if self.sv_gate {
+            match crate::sv::build_centroid(model_dir) {
+                Ok((cen, n)) => {
+                    let json = serde_json::to_string(&cen).unwrap_or_else(|_| "[]".into());
+                    match crate::sv::SvGate::load(std::path::Path::new(model_dir), &json) {
+                        Ok(g) => {
+                            self.sv = Some(g);
+                            msgs.push(format!(
+                                "[veto] voiceprint gate ready ({n} actively recorded centroids, threshold {:.2})",
+                                self.sv_threshold
+                            ));
+                            eprintln!("[veto] voiceprint gate ready ({n} actively recorded takes)");
+                        }
+                        Err(e) => {
+                            self.sv_gate = false;
+                            eprintln!("[veto] failed to load the voiceprint gate; disabled: {e:#}");
+                            msgs.push(format!(
+                                "[veto] failed to load the voiceprint gate; disabled: {e:#}"
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.sv_gate = false;
+                    eprintln!("[veto] failed to build the voiceprint centroid; disabled: {e:#}");
+                    msgs.push(format!(
+                        "[veto] failed to build the voiceprint centroid (model_dir={model_dir}); disabled: {e:#}"
+                    ));
+                }
+            }
+        }
+        msgs
+    }
+
+    /// Returns Err(debug message) when the trigger is vetoed.
+    fn passed(&mut self, tg: &crate::udkws_v2::Trigger) -> Result<(), String> {
+        const SR: f64 = 16000.0;
+        let i0 = (((tg.start_sec as f64 - 0.9) - self.ring_base_sec) * SR).max(0.0) as usize;
+        let i1 = (((tg.end_sec as f64 + 0.1) - self.ring_base_sec) * SR)
+            .min(self.veto_ring.len() as f64) as usize;
+        if i1 <= i0 {
+            return Ok(()); // No matching audio in the ring -> allow, never a false veto
+        }
+        let win = self.veto_ring[i0..i1].to_vec();
+        if self.vad_gate {
+            if let Some(v) = &mut self.vad {
+                let run = v
+                    .prob_sequence(&win)
+                    .map(|p| longest_speech_run(&p, self.vad_threshold, VAD_MAX_GAP_FRAMES))
+                    .unwrap_or(usize::MAX); // A VAD inference failure counts as speech
+                if run < VAD_MIN_SPEECH_FRAMES {
+                    return Err(format!(
+                        "[vad-veto] t={:.2}s cmd={} non-speech (longest speech run {run} frames < {VAD_MIN_SPEECH_FRAMES}, threshold {:.2}); trigger vetoed",
+                        tg.start_sec, tg.cmd, self.vad_threshold
+                    ));
+                }
+            }
+        }
+        if self.sv_gate {
+            if let Some(g) = &mut self.sv {
+                match g.similarity(&win) {
+                    Ok(c) if c < self.sv_threshold => {
+                        return Err(format!(
+                            "[sv-veto] t={:.2}s cmd={} voiceprint={c:.3} (not the enrolled speaker); trigger vetoed",
+                            tg.start_sec, tg.cmd
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("[sv-veto] voiceprint inference failed (allowing): {e:#}"),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct LiveProcessor {
     command_to_key: HashMap<String, String>,
     judge_report: Vec<String>,
     command_to_mode: HashMap<String, String>,
     command_to_mutex: HashMap<String, Vec<String>>,
 
-    // encoder block parameters (decided by the model)
-    chunk_frames: usize, // Input frames per block (chunk-16=45 / chunk-8=29)
-    hop_frames: usize,   // Frame step between blocks (chunk-16=16 / chunk-8=8)
+    // encoder block pacing (decided by the model)
+    clock: BlockClock,
 
-    // state
-    pub global_frame: i64, // Global frame counter (used by decoder.step)
-    audio_buffer: Vec<f32>,
-    consumed_frames: usize, // Consumed Fbank frames
-
-    // VAD (voice activity detection)
-    speech_energy_threshold: f32, // RMS threshold; below this counts as silence
-    is_speaking: bool,
-    rms_ema: f32, // Exponential moving average of the level (smoothing)
+    // UI/diagnostic metering
+    meter: InputMeter,
 
     // key state
     pub emit_keys: bool, // false = replay mode (record only, no real key presses)
     pub enabled: std::sync::Arc<std::sync::atomic::AtomicBool>, // Global switch (shared by the settings page and the hotkey)
     pub key_events: Vec<(i64, &'static str, String, String, f64)>,
-    vad_gate: bool, // Silero non-speech veto (no speech in the trigger window -> veto)
-    sv_gate: bool, // Speaker-verification veto (voiceprint in the trigger window != enrolled speaker -> veto)
-    sv_threshold: f32, // Voiceprint veto threshold (default 0.35; env VIQ_SV_GATE_THR)
-    vad_threshold: f32, // VAD per-frame speech probability threshold (default 0.5)
-    vad: Option<crate::silero::SileroVad>,
-    sv: Option<crate::sv::SvGate>,
-    veto_ring: Vec<f32>, // 16 kHz audio ring (<=2 s) read by the veto checks
-    ring_base_sec: f64,  // Stream time in seconds of veto_ring[0]
+    veto: VetoGate,
     pub keypress_count: usize, // Number of key presses executed (tap = press)
-    pub last_command: String, // Most recently triggered command name
-    pub last_key: String, // Most recently triggered key (shown in the UI)
-    pub last_volume: f32, // RMS level of the latest audio block (shown in the UI)
-    last_audible_frame: i64,
+    pub last_command: String,  // Most recently triggered command name
+    pub last_key: String,      // Most recently triggered key (shown in the UI)
 
     pub swallowed_events: Vec<(i64, String)>, // Path completed but gating did not let it through (miss and debounce diagnostics); the cap truncates the head so it stays bounded (compact_event_logs)
     pub swallowed_count: u64,
     pub debug_events: Vec<String>, // Ring buffer of decision detail (per-frame gating decisions, at most 20000 entries)
 
     // Energy timeline: per-block RMS + VAD state + onset rise, used by gating and to align triggers with the energy curve
-    block_counter: u64, // Audio block counter (50 ms per block, used to derive the timeline)
     pub energy_trace: Vec<String>, // Ring buffer of energy log lines (capped at 40000)
 
-    buf_base_frame: usize, // Absolute frame number at the start of audio_buffer (updated on trim)
     /// v2 decision engine (the only decision path). None when construction failed; see `v2_error`.
     /// 256-dim encoder + syllable-nuclei / activity gate + emission-level refractory period.
     pub v2: Option<crate::udkws_v2::Engine>,
@@ -340,43 +591,19 @@ impl LiveProcessor {
             command_to_mode,
             command_to_mutex,
             judge_report,
-            chunk_frames,
-            hop_frames,
-            global_frame: 0,
-            audio_buffer: Vec::new(),
-            consumed_frames: 0,
-            speech_energy_threshold: gate.speech_energy_threshold,
-            is_speaking: false,
-            rms_ema: 0.0,
+            clock: BlockClock::new(chunk_frames, hop_frames),
+            meter: InputMeter::new(gate.speech_energy_threshold),
             emit_keys: true,
             enabled: enabled_flag,
             key_events: Vec::new(),
-            vad_gate: std::env::var("VIQ_VAD_GATE")
-                .map(|v| v == "1")
-                .unwrap_or(false),
-            sv_gate: std::env::var("VIQ_SV_GATE")
-                .map(|v| v == "1")
-                .unwrap_or(false),
-            sv_threshold: std::env::var("VIQ_SV_GATE_THR")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0.35),
-            vad_threshold: 0.5,
-            vad: None,
-            sv: None,
-            veto_ring: Vec::new(),
-            ring_base_sec: 0.0,
+            veto: VetoGate::from_env(),
             keypress_count: 0,
             last_command: String::new(),
             last_key: String::new(),
-            last_volume: 0.0,
-            last_audible_frame: -1,
             swallowed_events: Vec::new(),
             swallowed_count: 0,
             debug_events: Vec::new(),
-            block_counter: 0,
             energy_trace: Vec::new(),
-            buf_base_frame: 0,
             v2,
             v2_error,
             passcode_cmd: String::new(),
@@ -398,14 +625,6 @@ impl LiveProcessor {
             macro_notices: Vec::new(),
             live_streaming: true,
         }
-    }
-
-    /// Whether the level EMA crossed the speech threshold (UI indication and the "last audible frame" diagnostic only).
-    fn is_speech(&mut self, rms: f32) -> bool {
-        let alpha = 0.3f32;
-        self.rms_ema = alpha * rms + (1.0 - alpha) * self.rms_ema;
-        self.is_speaking = self.rms_ema > self.speech_energy_threshold;
-        self.is_speaking
     }
 
     /// Appends decision detail (diagnostic log ring buffer: the most recent 20000 entries, dropping the head beyond that;
@@ -450,14 +669,19 @@ impl LiveProcessor {
         }
         let held: Vec<(String, String)> = self.toggle_held.drain().collect();
         for (cmd, key) in held {
-            self.key_events
-                .push((self.global_frame, "up", key.clone(), cmd.to_string(), 0.0));
+            self.key_events.push((
+                self.meter.global_frame,
+                "up",
+                key.clone(),
+                cmd.to_string(),
+                0.0,
+            ));
             if self.emit_keys {
                 keys::key_up(&key);
             }
             self.push_debug(format!(
                 "[toggle] frame={} cmd={cmd} up {key}(released in bulk on stop or reload)",
-                self.global_frame
+                self.meter.global_frame
             ));
         }
     }
@@ -468,14 +692,19 @@ impl LiveProcessor {
         let Some(key) = self.toggle_held.remove(cmd) else {
             return;
         };
-        self.key_events
-            .push((self.global_frame, "up", key.clone(), cmd.to_string(), 0.0));
+        self.key_events.push((
+            self.meter.global_frame,
+            "up",
+            key.clone(),
+            cmd.to_string(),
+            0.0,
+        ));
         if self.emit_keys {
             keys::key_up(&key);
         }
         self.push_debug(format!(
             "[toggle] frame={} cmd={cmd} up {key}(released when the command is deleted)",
-            self.global_frame
+            self.meter.global_frame
         ));
     }
 
@@ -583,45 +812,21 @@ impl LiveProcessor {
     /// Silence beyond the threshold -> clear gating state (the encoder cache keeps its continuity)
     /// Appends a batch of new audio samples and tries to process them
     pub fn add_audio(&mut self, samples_16khz: &[f32]) -> anyhow::Result<()> {
-        // Compute the level
-        if !samples_16khz.is_empty() {
-            let mut sum_sq = 0.0f32;
-            for &s in samples_16khz {
-                sum_sq += s * s;
-            }
-            let rms = (sum_sq / samples_16khz.len() as f32).sqrt();
-            self.last_volume = rms;
-            if rms > AUDIBLE_RMS_THRESHOLD {
-                self.last_audible_frame = self.global_frame;
-            }
-            self.is_speech(rms);
-            // The frame counter advances on 10 ms mel frames (v2 keeps its own frame numbering; this one feeds diagnostics
-            // such as frames_since_audible)
-            self.global_frame += (samples_16khz.len() / 160) as i64;
-            if crate::udkws_v2::debug_log_on() {
-                let spk = if self.is_speaking { "SPK" } else { "---" };
-                let t_ms = self.block_counter;
-                self.push_energy(format!("[E] t={t_ms}ms rms={rms:.4} spk={spk}"));
-            }
-            self.block_counter += (samples_16khz.len() as u64) * 1000 / TARGET_SAMPLE_RATE as u64;
+        let frame = self.meter.observe(samples_16khz);
+        if !samples_16khz.is_empty() && crate::udkws_v2::debug_log_on() {
+            let spk = if frame.speaking { "SPK" } else { "---" };
+            self.push_energy(format!(
+                "[E] t={}ms rms={:.4} spk={spk}",
+                frame.block_ms, frame.rms
+            ));
         }
 
         // v2: feed raw samples (10 ms frame activity flags, used by the activity gate).
         if let Some(v2) = self.v2.as_mut() {
             v2.push_samples(samples_16khz);
         }
-        // Feed the veto layer's audio ring (rolling, <=2 s; the voiceprint and VAD checks read the trigger window from it)
-        if self.vad_gate || self.sv_gate {
-            self.veto_ring.extend_from_slice(samples_16khz);
-            const RING_CAP: usize = 48000;
-            if self.veto_ring.len() > RING_CAP {
-                let over = self.veto_ring.len() - RING_CAP;
-                self.veto_ring.drain(..over);
-                self.ring_base_sec += over as f64 / 16000.0;
-            }
-        }
-
-        self.audio_buffer.extend_from_slice(samples_16khz);
+        self.veto.observe(samples_16khz);
+        self.clock.push(samples_16khz);
         self.process()
     }
 
@@ -630,23 +835,7 @@ impl LiveProcessor {
         if self.v2.is_none() {
             return Ok(());
         }
-        loop {
-            // Number of audio samples needed to consume the block from consumed_frames to consumed_frames + chunk_frames
-            let last_frame = self.consumed_frames + self.chunk_frames - 1;
-            let needed = last_frame * HOP_LEN + FRAME_LEN;
-            if self.audio_buffer.len() < needed {
-                break; // Not enough samples; wait for the next batch
-            }
-            self.consumed_frames += self.hop_frames;
-            // Trim the buffer: keep samples starting at consumed_frames - hop_frames*3
-            if self.consumed_frames >= self.hop_frames * 4 {
-                let keep_frame = self.consumed_frames - self.hop_frames * 3;
-                let keep_sample = keep_frame * HOP_LEN;
-                self.audio_buffer
-                    .drain(..keep_sample.min(self.audio_buffer.len()));
-                self.consumed_frames -= keep_frame;
-                self.buf_base_frame += keep_frame;
-            }
+        while self.clock.try_advance() {
             // Only the live (streaming) path polls streaming triggers; replay finalisation goes through the CLI's Engine::finish
             let trigs = self
                 .v2
@@ -692,8 +881,7 @@ impl LiveProcessor {
     #[cfg(test)]
     pub fn set_replay_mode(&mut self) {
         self.emit_keys = false;
-        self.vad_gate = false;
-        self.sv_gate = false;
+        self.veto.disable();
         // Macros: replay runs inline and instantaneously (no spawned thread, no real keys, no sleeping -- deterministic replay)
         self.live_streaming = false;
         if let Some(v2) = self.v2.as_mut() {
@@ -702,103 +890,21 @@ impl LiveProcessor {
     }
 
     pub fn init_veto(&mut self, model_dir: &str) {
-        let assets = crate::exe_dir()
-            .map(|d| d.join("assets"))
-            .unwrap_or_else(|| std::path::PathBuf::from("assets"));
-        if self.vad_gate {
-            match crate::silero::SileroVad::load(&assets.join("silero_vad.onnx"), 16000) {
-                Ok(v) => {
-                    self.vad = Some(v);
-                    self.push_debug(
-                        "[veto] Silero VAD loaded (non-speech triggers will be blocked)".into(),
-                    );
-                }
-                Err(e) => {
-                    self.vad_gate = false;
-                    eprintln!("[veto] failed to load Silero VAD; disabled: {e:#}");
-                    self.push_debug(format!("[veto] failed to load Silero VAD; disabled: {e:#}"));
-                }
-            }
-        }
-        if self.sv_gate {
-            match crate::sv::build_centroid(model_dir) {
-                Ok((cen, n)) => {
-                    let json = serde_json::to_string(&cen).unwrap_or_else(|_| "[]".into());
-                    match crate::sv::SvGate::load(std::path::Path::new(model_dir), &json) {
-                        Ok(g) => {
-                            self.sv = Some(g);
-                            self.push_debug(format!(
-                                "[veto] voiceprint gate ready ({n} actively recorded centroids, threshold {:.2})",
-                                self.sv_threshold
-                            ));
-                            eprintln!("[veto] voiceprint gate ready ({n} actively recorded takes)");
-                        }
-                        Err(e) => {
-                            self.sv_gate = false;
-                            eprintln!("[veto] failed to load the voiceprint gate; disabled: {e:#}");
-                            self.push_debug(format!(
-                                "[veto] failed to load the voiceprint gate; disabled: {e:#}"
-                            ));
-                        }
-                    }
-                }
-                Err(e) => {
-                    self.sv_gate = false;
-                    eprintln!("[veto] failed to build the voiceprint centroid; disabled: {e:#}");
-                    self.push_debug(format!(
-                        "[veto] failed to build the voiceprint centroid (model_dir={model_dir}); disabled: {e:#}"
-                    ));
-                }
-            }
+        for msg in self.veto.init(model_dir) {
+            self.push_debug(msg);
         }
     }
 
-    /// Trigger-window veto: VAD (not speech) and voiceprint (not the enrolled speaker) chained. Returns true = allow.
-    /// The audio window is trigger start -0.9 s to trigger end +0.1 s, taken from veto_ring.
+    /// Trigger-window veto wrapper: true = allow; logs the reason when vetoed.
     fn passed_veto(&mut self, tg: &crate::udkws_v2::Trigger) -> bool {
-        const SR: f64 = 16000.0;
-        let i0 = (((tg.start_sec as f64 - 0.9) - self.ring_base_sec) * SR).max(0.0) as usize;
-        let i1 = (((tg.end_sec as f64 + 0.1) - self.ring_base_sec) * SR)
-            .min(self.veto_ring.len() as f64) as usize;
-        if i1 <= i0 {
-            return true; // No matching audio in the ring (should not happen) -> allow, never a false veto
-        }
-        let win = self.veto_ring[i0..i1].to_vec();
-        if self.vad_gate {
-            if let Some(v) = &mut self.vad {
-                let run = v
-                    .prob_sequence(&win)
-                    .map(|p| longest_speech_run(&p, self.vad_threshold, VAD_MAX_GAP_FRAMES))
-                    .unwrap_or(usize::MAX); // A VAD inference failure counts as speech, so nothing is vetoed by mistake
-                if run < VAD_MIN_SPEECH_FRAMES {
-                    let msg = format!(
-                        "[vad-veto] t={:.2}s cmd={} non-speech (longest speech run {run} frames < {VAD_MIN_SPEECH_FRAMES}, threshold {:.2}); trigger vetoed",
-                        tg.start_sec, tg.cmd, self.vad_threshold
-                    );
-                    self.push_debug(msg.clone());
-                    eprintln!("{msg}");
-                    return false;
-                }
+        match self.veto.passed(tg) {
+            Ok(()) => true,
+            Err(msg) => {
+                self.push_debug(msg.clone());
+                eprintln!("{msg}");
+                false
             }
         }
-        if self.sv_gate {
-            if let Some(g) = &mut self.sv {
-                match g.similarity(&win) {
-                    Ok(c) if c < self.sv_threshold => {
-                        let msg = format!(
-                            "[sv-veto] t={:.2}s cmd={} voiceprint={c:.3} (not the enrolled speaker); trigger vetoed",
-                            tg.start_sec, tg.cmd
-                        );
-                        self.push_debug(msg.clone());
-                        eprintln!("{msg}");
-                        return false;
-                    }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("[sv-veto] voiceprint inference failed (allowing): {e:#}"),
-                }
-            }
-        }
-        true
     }
 
     fn emit_hold_events(&mut self, events: Vec<crate::udkws_v2::HoldEvent>) {
@@ -870,11 +976,11 @@ impl LiveProcessor {
             if let Some(key) = key {
                 // Throttle mode has no single physical key-up; record the logical end only.
                 self.key_events
-                    .push((self.global_frame, "up", key, cmd.clone(), 0.0));
+                    .push((self.meter.global_frame, "up", key, cmd.clone(), 0.0));
             }
         } else if let Some(key) = key {
             self.key_events
-                .push((self.global_frame, "up", key.clone(), cmd.clone(), 0.0));
+                .push((self.meter.global_frame, "up", key.clone(), cmd.clone(), 0.0));
             if self.emit_keys {
                 keys::key_up(&key);
             }
@@ -899,7 +1005,7 @@ impl LiveProcessor {
                     let summary = v2.diag_summary();
                     self.push_debug(format!(
                         "[heartbeat] level={:.4} {}",
-                        self.last_volume, summary
+                        self.meter.last_volume, summary
                     ));
                 }
             }
@@ -952,7 +1058,7 @@ impl LiveProcessor {
                 continue;
             }
             let toggle_release = self.toggle_held.contains_key(&tg.cmd);
-            if (self.vad_gate || self.sv_gate) && !toggle_release && !self.passed_veto(&tg) {
+            if self.veto.active() && !toggle_release && !self.passed_veto(&tg) {
                 continue;
             }
             let key = self
@@ -960,7 +1066,8 @@ impl LiveProcessor {
                 .get(&tg.cmd)
                 .cloned()
                 .unwrap_or_default();
-            let frame = ((tg.start_sec as f64) * 100.0 / self.hop_frames as f64).round() as i64;
+            let frame =
+                ((tg.start_sec as f64) * 100.0 / self.clock.hop_frames() as f64).round() as i64;
             let mut mode = self
                 .command_to_mode
                 .get(&tg.cmd)
@@ -1196,11 +1303,9 @@ impl LiveProcessor {
                         if self.emit_keys {
                             if self.live_streaming {
                                 let k = key.clone();
-                                let hold_ms = self
-                                    .command_to_tap_hold
-                                    .get(&tg.cmd)
-                                    .copied()
-                                    .unwrap_or(30) as u64;
+                                let hold_ms =
+                                    self.command_to_tap_hold.get(&tg.cmd).copied().unwrap_or(30)
+                                        as u64;
                                 std::thread::Builder::new()
                                     .name("tap-key".into())
                                     .spawn(move || {
@@ -1240,7 +1345,7 @@ impl LiveProcessor {
 
     /// Current speaking state (tests and UI)
     pub fn is_speaking(&self) -> bool {
-        self.is_speaking
+        self.meter.is_speaking
     }
 
     /// Command name list (UI)
@@ -1255,15 +1360,11 @@ impl LiveProcessor {
 
     /// Latest level (UI)
     pub fn last_volume(&self) -> f32 {
-        self.last_volume
+        self.meter.last_volume
     }
 
     pub fn frames_since_audible(&self) -> Option<i64> {
-        if self.last_audible_frame < 0 {
-            None
-        } else {
-            Some(self.global_frame - self.last_audible_frame)
-        }
+        self.meter.frames_since_audible()
     }
 
     /// Most recent triggered command (UI)
@@ -1281,7 +1382,7 @@ impl LiveProcessor {
     }
 
     pub fn frame_sec(&self) -> f64 {
-        self.hop_frames as f64 / 100.0
+        self.clock.hop_seconds()
     }
 }
 

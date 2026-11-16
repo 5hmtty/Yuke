@@ -1,0 +1,524 @@
+use super::*;
+
+impl Engine {
+    /// Live causal advance (streaming + nuclei only): incremental plateau rows (curves, gating, floor and mask are all
+    /// computable row by row) -> burst opening (plateau start, expanded back by energy) -> envelope counter (rolling Q99 + valley
+    /// confirmation, emitting as soon as the peak distance is exceeded) -> per-nucleus identity -> accepted. final_flush=true (finish) appends the tail rows and forces the burst closed.
+    pub(super) fn advance_nuclei_live(&mut self, final_flush: bool) {
+        let Some(nuc) = self.nuc.as_mut() else { return };
+        let live = match &mut nuc.mode {
+            NucleiMode::Live(live) => live,
+            NucleiMode::Offline(_) => return,
+        };
+        let act = &self.act_frames; // Disjoint field borrow with respect to nuc
+        if final_flush {
+            nuc.st8.finish();
+        }
+        let a_up = 1.0 - (-1.0 / nuc.p.tau_rows.max(1.0)).exp();
+        let a_dn = (a_up * (1.0 - nuc.p.floor_p) / nuc.p.floor_p.max(1e-6)).min(1.0);
+        let min_rows = ((nuc.p.min_plateau_sec / 0.08).ceil() as usize).max(2);
+        // -- 1) new rows -> curves / gating / floor / mask -> runs -> burst opening --
+        while live.st8_seen < nuc.st8.abs_len() {
+            let g = live.st8_seen;
+            // Re-base after head trimming: available absolute frames = act_base + act.len()
+            if self.act_base + act.len() < 8 * (g + 1) {
+                break; // Activity frames not ready yet (they advance before mel, so this does not happen in practice)
+            }
+            live.st8_seen += 1;
+            // Same-command adaptive merge hole (rows): effective once the rolling median character length has >= 2 samples (same rule as the offline slow path)
+            let gap = median_of(&nuc.single_durs)
+                .filter(|_| nuc.single_durs.len() >= 2)
+                .map(|m| m.max(nuc.p.merge_gap_sec))
+                .unwrap_or(nuc.p.merge_gap_sec);
+            let max_hole = (gap / 0.08).floor() as usize;
+            live.hold.begin_row();
+            for ci in 0..nuc.templates.cents.len() {
+                if live.routes.get(ci).copied() == Some(Route::Hold) {
+                    let hw = live.hold.win_rows();
+                    if g + 1 >= hw {
+                        let hb = nuc.st8.head_base;
+                        let cosv = pooled_cos(
+                            &nuc.st8.cs,
+                            (g + 1 - hw).saturating_sub(hb),
+                            (g + 1) - hb,
+                            &nuc.templates.cents[ci],
+                        );
+                        let mut s = 0.0f64;
+                        for j in (g + 1 - hw)..(g + 1) {
+                            for f in (8 * j)..(8 * j + 8) {
+                                if act
+                                    .get(f.saturating_sub(self.act_base))
+                                    .copied()
+                                    .unwrap_or(false)
+                                {
+                                    s += 1.0;
+                                }
+                            }
+                        }
+                        let gate = s / (8 * hw) as f64;
+                        live.hold.step(ci, g, cosv, gate);
+                    }
+                    continue;
+                }
+                let w = nuc.p.curve_win_rows;
+                let (mask, _cosv) = if g + 1 < w {
+                    (false, INVALID)
+                } else {
+                    let hb = nuc.st8.head_base;
+                    let cosv = pooled_cos(
+                        &nuc.st8.cs,
+                        (g + 1 - w).saturating_sub(hb),
+                        (g + 1) - hb,
+                        &nuc.templates.cents[ci],
+                    );
+                    let mut s = 0.0f64;
+                    for j in (g + 1 - w)..(g + 1) {
+                        for f in (8 * j)..(8 * j + 8) {
+                            // Re-base after head trimming: absolute frame number -> relative index
+                            // (the trim base is always <= the gating window's left edge 8×(st8_seen+1−w), so this cannot go out of bounds)
+                            if act
+                                .get(f.saturating_sub(self.act_base))
+                                .copied()
+                                .unwrap_or(false)
+                            {
+                                s += 1.0;
+                            }
+                        }
+                    }
+                    let gate = s / (8 * w) as f64;
+                    let valid = gate >= nuc.p.gate_frac;
+                    // Floor increment (step-equivalent to floor_track_nuclei: valid-frame updates and silence decay)
+                    let q = if valid {
+                        let x = cosv;
+                        let v = match live.floor_q[ci] {
+                            None => x - nuc.p.delta_plateau,
+                            Some(qv) => {
+                                let a = if x >= qv { a_up } else { a_dn };
+                                qv + a * (x - qv)
+                            }
+                        };
+                        live.floor_last[ci] = Some(v);
+                        Some(v)
+                    } else {
+                        live.floor_q[ci].map(|qv| {
+                            let target = live.floor_last[ci].unwrap_or(qv) - nuc.p.sil_drop;
+                            qv + nuc.p.a_sil * (target - qv)
+                        })
+                    };
+                    live.floor_q[ci] = q;
+                    let fl = q.unwrap_or(0.0);
+                    let vmask = valid && cosv > fl + nuc.p.delta_plateau && cosv >= nuc.p.min_conf;
+                    if nuclei_diag_on() {
+                        eprintln!(
+                            "[nlive-row] g={g} cmd={ci} cos={cosv:.4} gate={gate:.3} valid={valid} floor={fl:.4} mask={vmask}"
+                        );
+                    }
+                    (vmask, cosv)
+                };
+                run_update(&mut live.runs[ci], g, mask, max_hole, min_rows);
+            }
+            live.hold.row_end(g);
+            // Burst opening: any command run reaches the minimum plateau duration (opening lags by one row so short runs never form a burst)
+            if live.burst.is_none() {
+                for r in live.runs.iter() {
+                    if let Some((a, b)) = r.open {
+                        if b - a + 1 >= min_rows {
+                            // Re-base after head trimming: convert the burst start walk-back to a relative index
+                            // and add the base back to restore the absolute frame number (an out-of-range walk-back is clamped to the trim base, and
+                            // the actual counting start is further clamped by the envelope ring's env_base, so the semantics are unchanged)
+                            let a10 = burst_start_causal(
+                                act,
+                                (a * 8).saturating_sub(self.act_base),
+                                nuc.p.burst_gap_frames,
+                            ) + self.act_base;
+                            let diag = nuclei_diag_on();
+                            if diag {
+                                eprintln!(
+                                    "[nlive] burst open a10={a10} (row {a}/{b})",
+                                    a = a,
+                                    b = b
+                                );
+                            }
+                            let mut ctr = LiveCounter::new(
+                                nuc.p.valley_db,
+                                2.0,
+                                nuc.p.min_dist_frames,
+                                nuc.p.thr_q,
+                                nuc.p.rel_db,
+                                diag,
+                            );
+                            // 2) Counter stall-release parameters (see the NucleiParams comment)
+                            ctr.absorb_max_frames = nuc.p.absorb_max_frames;
+                            ctr.start();
+                            // Session-level quantiles move into the counter with the burst (and back out on close); nucleus peak prominence takes over the configured value
+                            ctr.sess_q = std::mem::take(&mut live.sess_q);
+                            if nuc.p.hold_frames > 0 {
+                                ctr.hold =
+                                    Some((nuc.p.hold_frames, nuc.p.sup_db, nuc.p.hold_max_depth));
+                            }
+                            let start = a10.max(live.consumed_watermark);
+                            live.burst_seq = live.burst_seq.wrapping_add(1);
+                            let bseq = live.burst_seq;
+                            live.burst = Some(LiveBurst {
+                                counter: ctr,
+                                a10: start,
+                                counted_upto: start,
+                                n_nuclei: 0,
+                                seq: bseq,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if final_flush {
+            live.hold.force_release("finish");
+        }
+        let env_end = live.env_base + live.env.len();
+        let mut new_nuclei: Vec<(usize, f64)> = Vec::new();
+        if let Some(bst) = live.burst.as_mut() {
+            let lo = bst.a10.max(live.env_base);
+            if bst.counted_upto < lo {
+                bst.counted_upto = lo;
+            }
+            while bst.counted_upto + 2 <= env_end.saturating_sub(1) {
+                let i = bst.counted_upto;
+                let (a, b) = smooth_window_bounds(i, live.env_base);
+                let x = live.env[a - live.env_base..=b - live.env_base]
+                    .iter()
+                    .sum::<f64>()
+                    / ((b - a + 1) as f64);
+                bst.counted_upto += 1;
+                bst.counter.feed(i, x);
+                new_nuclei.extend(bst.counter.emitted.drain(..));
+            }
+            bst.n_nuclei += new_nuclei.len();
+        }
+        // Burst close: all runs closed + activity silent for > 0.3 s (or finish / 2-stall timeout) -> emit pending candidates plus single-character duration evidence
+        let any_open = live.runs.iter().any(|r| r.open.is_some());
+        let burst_expired = live.burst.as_ref().map_or(false, |b| {
+            nuc.p.burst_max_frames > 0
+                && env_end >= 31
+                && env_end - 1 >= b.a10 + nuc.p.burst_max_frames
+        });
+        let close_now = if live.burst.is_some() {
+            if burst_expired {
+                true
+            } else {
+                !any_open && {
+                    let quiet =
+                        env_end >= 31 && live.last_act_frame + nuc.p.burst_gap_frames < env_end - 1;
+                    final_flush || quiet
+                }
+            }
+        } else {
+            false
+        };
+        if close_now {
+            let mut bst = live.burst.take().unwrap();
+            if nuclei_diag_on() {
+                eprintln!(
+                    "[nlive] burst close a10={} n={}{}",
+                    bst.a10,
+                    bst.n_nuclei,
+                    if burst_expired {
+                        " (closed by timeout)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            live.consumed_watermark = live.consumed_watermark.max(bst.counted_upto);
+            live.sess_q = std::mem::take(&mut bst.counter.sess_q); // Quantiles move back, persisting across bursts
+            bst.counter.close();
+            let flushed = bst.counter.emitted.drain(..).collect::<Vec<_>>();
+            if bst.n_nuclei + flushed.len() == 1 && live.last_act_frame > bst.a10 {
+                // Single-character plateau evidence (burst energy duration) -> rolling median (same source as the slow merge rule)
+                nuc.single_durs
+                    .push((live.last_act_frame - bst.a10) as f64 * 0.01);
+                if nuc.single_durs.len() > 24 {
+                    nuc.single_durs.remove(0);
+                }
+            }
+            new_nuclei.extend(flushed);
+        }
+        // -- 3) per-nucleus identity (centred-window raw cosine argmax across all commands; same as offline finish_nuclei) --
+        // Nuclei whose window tail rows are not flushed are held first (judged only once g1 <= flushed rows; finish forces it),
+        // keeping the identity window as long as replay's -- otherwise pooled_cos returns −1 on an empty window and argmax degenerates to cmd0.
+        if !new_nuclei.is_empty() {
+            // Nuclei are queued with their burst sequence number (the grouping id; they belong to the current or just-closed burst)
+            let bseq = live.burst_seq;
+            live.pending_ident
+                .extend(new_nuclei.drain(..).map(|(pf, h)| (pf, h, bseq)));
+        }
+        if !live.pending_ident.is_empty() {
+            let rows_flushed = nuc.st8.abs_len();
+            let hb = nuc.st8.head_base;
+            let mut ready_until = 0usize;
+            for (k, (pf, _h, _s)) in live.pending_ident.iter().enumerate() {
+                let tau = *pf as f64 * 0.01;
+                let g1 =
+                    round_half_even((tau + nuc.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
+                if !final_flush && g1 > rows_flushed {
+                    break; // Preserve order: while the head is incomplete, everything waits
+                }
+                ready_until = k + 1;
+            }
+            let emit_frame = env_end.saturating_sub(1);
+            let emit_ctx = EmitCtx {
+                exp: &nuc.templates.exp_nuclei,
+                seq: &nuc.templates.seq_tmpl,
+                min_conf: nuc.p.min_conf,
+                force_dtw: false,
+                diag: nuclei_diag_on(),
+                cmds: &self.cmds,
+            };
+            let dim = nuc.templates.cents.first().map(|c| c.len()).unwrap_or(0);
+            let diag_ident = diag_ident_on();
+            for (pf, _h, bseq) in live.pending_ident[..ready_until].iter() {
+                let tau = *pf as f64 * 0.01;
+                let g0 =
+                    round_half_even((tau - nuc.p.ident_back_sec - 0.04) / 0.08).max(0) as usize;
+                let mut g1 =
+                    round_half_even((tau + nuc.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
+                if final_flush {
+                    g1 = g1.min(rows_flushed).max(g0 + 1); // Forced decision on a truncated window (no more rows arrive)
+                }
+                let mut best = (-1.0f64, 0usize);
+                let mut second = -1.0f64;
+                for (ci, cent) in nuc.templates.cents.iter().enumerate() {
+                    let c = pooled_cos(
+                        &nuc.st8.cs,
+                        g0.saturating_sub(hb),
+                        g1.saturating_sub(hb),
+                        cent,
+                    );
+                    if c > best.0 {
+                        second = best.0;
+                        best = (c, ci);
+                    } else if c > second {
+                        second = c;
+                    }
+                }
+                if diag_ident {
+                    eprintln!(
+                        "[nlive-ident] pf={pf} bseq={bseq} cmd={cmd_i}({name}) best={best:.4} second={second:.4} min_conf={mc:.4} {verdict}",
+                        pf = pf,
+                        bseq = bseq,
+                        cmd_i = best.1,
+                        name = self.cmds.get(best.1).map(String::as_str).unwrap_or("?"),
+                        best = best.0,
+                        second = second,
+                        mc = nuc.p.min_conf,
+                        verdict = if best.0 < nuc.p.min_conf {
+                            "reject-minconf"
+                        } else {
+                            "full-ok"
+                        },
+                    );
+                }
+                if best.0 < nuc.p.min_conf {
+                    self.rejected = self.rejected.saturating_add(1);
+                    continue;
+                }
+                push_diag_capped(&mut live.diag, (*pf, emit_frame, best.1, best.0));
+                let nuc_j = NucJudged {
+                    pf: *pf,
+                    cmd: best.1,
+                    score: best.0,
+                    start: (tau - 0.04) as f32,
+                    end: (tau + 0.04) as f32,
+                    emb: window_embedding(
+                        &nuc.st8.cs,
+                        g0.saturating_sub(hb),
+                        g1.saturating_sub(hb),
+                        dim,
+                    )
+                    .unwrap_or_default(),
+                };
+                stage_append(
+                    &emit_ctx,
+                    &mut live.stage,
+                    *bseq,
+                    nuc_j,
+                    &mut self.accepted,
+                    nuc.p.refr_pf,
+                    &mut nuc.refr_until_pf,
+                );
+            }
+            live.pending_ident.drain(..ready_until);
+        }
+        // Grouped-path moment c: the staged burst is closed and all its nuclei are judged -> emit the remainder (including the last group).
+        // Checked separately (not inside the ident block): after a burst closes pending_ident may already be empty,
+        // so that poll sees no identity decision and a missed check would delay the last group until the next burst.
+        // (a new burst not yet open, or a different sequence number, both count as "closed"; pending_ident's ordering guarantees "judged")
+        let stage_closed_all_judged = match &live.stage {
+            Some((sid, list)) => {
+                !list.is_empty()
+                    && live.burst.as_ref().map(|b| b.seq) != Some(*sid)
+                    && !live.pending_ident.iter().any(|(_, _, s)| s == sid)
+            }
+            None => false,
+        };
+        if stage_closed_all_judged {
+            if let Some((_, list)) = live.stage.take() {
+                let emit_ctx = EmitCtx {
+                    exp: &nuc.templates.exp_nuclei,
+                    seq: &nuc.templates.seq_tmpl,
+                    min_conf: nuc.p.min_conf,
+                    force_dtw: false,
+                    diag: nuclei_diag_on(),
+                    cmds: &self.cmds,
+                };
+                flush_stage_run(
+                    &emit_ctx,
+                    &list,
+                    &mut self.accepted,
+                    nuc.p.refr_pf,
+                    &mut nuc.refr_until_pf,
+                );
+            }
+        }
+    }
+}
+pub(super) fn smooth_window_bounds(i: usize, env_base: usize) -> (usize, usize) {
+    (i.saturating_sub(2).max(env_base), i + 2)
+}
+
+/// live burst start: from the plateau start frame, expand left to an activity hole wider than gap frames (the left half of burst_bounds, causal version;
+/// the plateau's start and midpoint lie in the same activity connected component, so the left edge agrees).
+pub(super) fn burst_start_causal(act: &[bool], from: usize, gap: usize) -> usize {
+    if act.is_empty() {
+        return 0;
+    }
+    let mut a = from.min(act.len() - 1) as i64;
+    let mut silence = 0i64;
+    while a > 0 && silence <= gap as i64 {
+        a -= 1;
+        silence = if act[a as usize] { 0 } else { silence + 1 };
+    }
+    (a + silence).max(0) as usize
+}
+
+/// Single-command plateau runs (incremental regions_from_mask + same-command adaptive merge)
+#[derive(Clone, Default)]
+pub(super) struct RunState {
+    pub(super) open: Option<(usize, usize)>, // (start, last_true) absolute rows
+    pub(super) hole: usize,
+    pub(super) prev: Option<(usize, usize)>, // Closed segment (a,b) (b half-open; short segments are dropped, merged ones take the union)
+}
+
+pub(super) fn run_update(r: &mut RunState, g: usize, mask: bool, max_hole: usize, min_rows: usize) {
+    if mask {
+        match r.open.as_mut() {
+            Some(o) => o.1 = g,
+            None => {
+                let merged = matches!(r.prev, Some(p) if g.saturating_sub(p.1) <= max_hole);
+                let start = if merged { r.prev.unwrap().0 } else { g };
+                r.open = Some((start, g));
+                if merged {
+                    r.prev = None;
+                }
+            }
+        }
+        r.hole = 0;
+    } else if r.open.is_some() {
+        r.hole += 1;
+        if r.hole > max_hole {
+            let (a, b) = r.open.take().unwrap();
+            if b + 1 - a >= min_rows {
+                r.prev = Some((a, b + 1));
+            }
+        }
+    }
+}
+
+/// Frame-level sustained-hold matcher (parrot-style: no segmentation, no peaks).
+
+/// Live causal path state (advances only when streaming=true; the offline full path never touches it)
+pub(super) struct LiveNuclei {
+    pub(super) sos: SosForward,
+    pub(super) acc: f32,
+    pub(super) acc_n: usize,
+    pub(super) env: Vec<f64>, // Raw dB envelope ring; absolute frame numbers start at env_base (10 ms grid, same as act_frames)
+    pub(super) env_base: usize,
+    pub(super) last_act_frame: usize,
+    pub(super) noise_floor: Option<f64>,
+    pub(super) st8_seen: usize, // Rows already pushed through plateau handling (= the st8.rows consumption cursor)
+    floor_q: Vec<Option<f64>>,  // [cmd] incremental floor state
+    floor_last: Vec<Option<f64>>, // [cmd] last valid floor (the silence-decay target)
+    runs: Vec<RunState>,        // [cmd] plateau runs
+    pub(super) burst: Option<LiveBurst>,
+    sess_q: RollingQuantile, // Session-level nucleus-count quantile (persists across bursts; moved into the counter on open, back on close)
+    consumed_watermark: usize, // Highest frame consumed by a closed burst (the lower bound for a new burst's back-expansion --
+    // Guards against activity-frame noise pushing the back-expansion out of bounds and re-consuming an already counted region of the previous burst)
+    pub(super) pending_ident: Vec<(usize, f64, u64)>, // Emitted nuclei awaiting identity (peak frame, hash, burst_seq; judged after the window tail flushes, in order)
+    pub(super) burst_seq: u64, // Opened-burst counter (the grouping id used by pending_ident and stage)
+    // Live staging for the grouped path: (burst_seq, judged nuclei of that burst). The list is always a single
+    // same-command run (guaranteed by moments a/b in stage_append); once the burst is closed and judged, advance_nuclei_live
+    // checks for emission at the end. None = no unemitted staging.
+    stage: Option<(u64, Vec<NucJudged>)>,
+    diag: Vec<(usize, usize, usize, f64)>, // (peak frame, emit frame, cmd_idx, cos)
+    routes: Vec<Route>,
+    pub(super) hold: HoldState,
+}
+
+pub(super) struct LiveBurst {
+    pub(super) counter: LiveCounter,
+    pub(super) a10: usize,
+    pub(super) counted_upto: usize,
+    pub(super) n_nuclei: usize,
+    pub(super) seq: u64, // Group sequence number (= LiveNuclei::burst_seq at open time)
+}
+
+impl LiveNuclei {
+    pub(super) fn new(n_cmds: usize) -> Self {
+        LiveNuclei {
+            sos: SosForward::new(),
+            acc: 0.0,
+            acc_n: 0,
+            env: Vec::new(),
+            env_base: 0,
+            last_act_frame: 0,
+            noise_floor: None,
+            st8_seen: 0,
+            floor_q: vec![None; n_cmds],
+            floor_last: vec![None; n_cmds],
+            runs: vec![RunState::default(); n_cmds],
+            burst: None,
+            sess_q: RollingQuantile::new(LIVE_Q_WINDOW_FRAMES),
+            consumed_watermark: 0,
+            pending_ident: Vec::new(),
+            burst_seq: 0,
+            stage: None,
+            diag: Vec::new(),
+            routes: vec![Route::Nuclei; n_cmds],
+            hold: HoldState::new(n_cmds),
+        }
+    }
+
+    pub(super) fn set_routes(&mut self, routes: &[Route]) {
+        self.routes = routes.to_vec();
+        self.hold.reset();
+    }
+}
+
+pub(super) fn trim_act_head(act_frames: &mut Vec<bool>, act_base: &mut usize, keep: usize) {
+    if act_frames.len() > keep {
+        let drop = act_frames.len() - keep;
+        act_frames.drain(..drop);
+        *act_base += drop;
+    }
+}
+
+pub(super) fn push_diag_capped(
+    diag: &mut Vec<(usize, usize, usize, f64)>,
+    e: (usize, usize, usize, f64),
+) {
+    diag.push(e);
+    if diag.len() > 20000 + 2000 {
+        let excess = diag.len() - 20000;
+        diag.drain(..excess);
+    }
+}
