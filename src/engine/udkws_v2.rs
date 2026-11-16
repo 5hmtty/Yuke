@@ -1,7 +1,13 @@
 //! UDKWS v2 decision pipeline: streaming features -> activity gate and burst segmentation -> syllable-nucleus counting -> identity matching -> emission.
-
-//! Template marker: `embed_proto_v2.json` ({cmd:{}}) only records which commands have a template;
-//! the acoustic templates are built by nuclei_cache from command_recordings (80 ms row grid).
+//!
+//! This file holds the runtime: `Engine` (entry points, mode dispatch), `NucleiParams` (the calibrated
+//! numbers), the encoder wrapper and the nuclei state that both modes share. The template pipeline lives
+//! beside it, split by direction:
+//!
+//! - `templates.rs` -- recordings -> acoustic template (offline batch, write side)
+//! - `identity.rs`  -- template vs rows -> score (read side)
+//! - `proto_io.rs`  -- `embed_proto_v2.json` ({cmd:{}}), which only records *which* commands have a template
+//! - `nuclei_cache.rs` (parent module) -- persists the templates so startup skips re-encoding
 
 use crate::features::{MEL_BINS, TARGET_SAMPLE_RATE, resample_linear};
 use anyhow::Context;
