@@ -154,12 +154,40 @@ pub(super) fn dtw_align_score(a: &[Vec<f32>], b: &[Vec<f32>], band: usize) -> Op
 /// Word-instance sequence score against one template: returns (best score, mode, fast, dtw).
 /// fast = mean cosine over equal-length per-position matches (only when every position clears min_conf);
 /// dtw = band-1 alignment mean. force_dtw skips the fast path so live and replay agree on the mode.
+/// How a sequence instance was scored. The two paths are not interchangeable: `Fast` requires an
+/// equal-length alignment with every position above `min_conf`, `Dtw` tolerates extra nuclei.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SeqMode {
+    Fast,
+    Dtw,
+}
+
+impl SeqMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            SeqMode::Fast => "fast",
+            SeqMode::Dtw => "dtw",
+        }
+    }
+}
+
+/// Score of one sequence-template instance, with the per-path scores the diagnostic line prints.
+/// `score` is the one that decides; `fast`/`dtw` are `None` when that path found no feasible
+/// alignment, which is exactly what the `[v2-seq]` line reports.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SeqScore {
+    pub(super) score: f64,
+    pub(super) mode: SeqMode,
+    pub(super) fast: Option<f64>,
+    pub(super) dtw: Option<f64>,
+}
+
 pub(super) fn seq_score_instance(
     emb: &[Vec<f32>],
     seq: &CmdSeqTemplate,
     min_conf: f64,
     force_dtw: bool,
-) -> Option<(f64, &'static str, Option<f64>, Option<f64>)> {
+) -> Option<SeqScore> {
     let mut fast: Option<f64> = None;
     let mut dtw: Option<f64> = None;
     for r in &seq.recs {
@@ -188,12 +216,17 @@ pub(super) fn seq_score_instance(
         }
     }
     let chosen = if force_dtw {
-        dtw.map(|s| (s, "dtw"))
+        dtw.map(|s| (s, SeqMode::Dtw))
     } else {
-        fast.map(|s| (s, "fast"))
-            .or_else(|| dtw.map(|s| (s, "dtw")))
+        fast.map(|s| (s, SeqMode::Fast))
+            .or_else(|| dtw.map(|s| (s, SeqMode::Dtw)))
     };
-    chosen.map(|(s, mode)| (s, mode, fast, dtw))
+    chosen.map(|(score, mode)| SeqScore {
+        score,
+        mode,
+        fast,
+        dtw,
+    })
 }
 
 // -- grouping --
@@ -252,20 +285,21 @@ pub(super) fn emit_word_instance(
 ) -> Vec<Accepted> {
     if let Some(seq) = seq {
         let emb: Vec<Vec<f32>> = run.iter().map(|n| n.emb.clone()).collect();
-        if let Some((s, mode, f, d)) = seq_score_instance(&emb, seq, min_conf, force_dtw) {
+        if let Some(sc) = seq_score_instance(&emb, seq, min_conf, force_dtw) {
             if diag {
                 eprintln!(
-                    "[v2-seq] {cmd_name} k={} n={} fast={:?} dtw={:?} → {} {s:.4}",
+                    "[v2-seq] {cmd_name} k={} n={} fast={:?} dtw={:?} → {} {:.4}",
                     run.len(),
                     seq.n,
-                    f,
-                    d,
-                    mode
+                    sc.fast,
+                    sc.dtw,
+                    sc.mode.as_str(),
+                    sc.score
                 );
             }
-            if s >= min_conf {
+            if sc.score >= min_conf {
                 return vec![(
-                    s,
+                    sc.score,
                     run[0].pf,
                     run[0].cmd,
                     run[0].start,
@@ -572,12 +606,12 @@ mod tests {
         };
         // Embeddings identical to the template -> fast path Some(1.0)
         let emb = vec![dirv(0), dirv(1)];
-        let (s, mode, f, d) = seq_score_instance(&emb, &seq, 0.45, false).unwrap();
-        assert_eq!(mode, "fast");
-        assert_eq!(s, 1.0);
-        assert_eq!(f, Some(1.0));
+        let sc = seq_score_instance(&emb, &seq, 0.45, false).unwrap();
+        assert_eq!(sc.mode, SeqMode::Fast);
+        assert_eq!(sc.score, 1.0);
+        assert_eq!(sc.fast, Some(1.0));
         assert!(
-            d.is_some(),
+            sc.dtw.is_some(),
             "control criterion: the DTW score is always computed"
         );
         // Second position swapped to a mixed direction (cos 0.8 < the 0.85 threshold) -> the fast path fails and DTW takes over
@@ -587,15 +621,16 @@ mod tests {
             *x = (*x as f64 / n) as f32;
         }
         let emb2 = vec![dirv(0), weak];
-        let (s2, mode2, f2, _) = seq_score_instance(&emb2, &seq, 0.85, false).unwrap();
+        let sc2 = seq_score_instance(&emb2, &seq, 0.85, false).unwrap();
         assert_eq!(
-            f2, None,
+            sc2.fast, None,
             "per-position threshold: any position below min_conf disables the fast path"
         );
-        assert_eq!(mode2, "dtw");
+        assert_eq!(sc2.mode, SeqMode::Dtw);
         assert!(
-            s2 >= 0.85,
-            "the DTW fallback score must pass the threshold (got {s2})"
+            sc2.score >= 0.85,
+            "the DTW fallback score must pass the threshold (got {})",
+            sc2.score
         );
     }
 

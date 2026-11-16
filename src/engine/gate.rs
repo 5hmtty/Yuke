@@ -312,12 +312,28 @@ enum MacroRun {
     RejectedCap,
 }
 
+/// Why a macro trigger was dropped. Both are user-visible: the UI turns them into different status lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroNoticeKind {
+    /// Re-entry ignored: the previous instance of this command is still running
+    Reentry,
+    /// Concurrency cap reached: too many macro instances are already live
+    Cap,
+}
+
+/// One dropped macro trigger, drained by the UI every frame.
+#[derive(Debug, Clone)]
+pub struct MacroNotice {
+    pub cmd: String,
+    pub kind: MacroNoticeKind,
+}
+
 /// Live macro execution gate: owns the instance registry (one entry per spawned thread, any policy), the
 /// re-entry policy and the bounded UI notice ring. Effects that belong to the trigger output (key_events,
 /// counters, log lines) stay with the caller.
 struct MacroGate {
     instances: Vec<MacroInstance>,
-    notices: Vec<(String, &'static str)>,
+    notices: Vec<MacroNotice>,
 }
 
 impl MacroGate {
@@ -354,7 +370,7 @@ impl MacroGate {
         match policy {
             Reentry::Concurrent => {
                 if self.active() >= MACRO_MAX_CONCURRENT {
-                    self.notice(cmd, "cap");
+                    self.notice(cmd, MacroNoticeKind::Cap);
                     MacroRun::RejectedCap
                 } else {
                     MacroRun::Allowed { interrupted: false }
@@ -367,7 +383,7 @@ impl MacroGate {
             }
             Reentry::Ignore => {
                 if self.is_running(cmd) {
-                    self.notice(cmd, "reentry");
+                    self.notice(cmd, MacroNoticeKind::Reentry);
                     MacroRun::IgnoredReentry
                 } else {
                     MacroRun::Allowed { interrupted: false }
@@ -438,13 +454,16 @@ impl MacroGate {
         }
     }
 
-    fn drain_notices(&mut self) -> Vec<(String, &'static str)> {
+    fn drain_notices(&mut self) -> Vec<MacroNotice> {
         std::mem::take(&mut self.notices)
     }
 
     /// Bounded notice ring (a stuck macro must not grow it without limit).
-    fn notice(&mut self, cmd: &str, kind: &'static str) {
-        self.notices.push((cmd.to_string(), kind));
+    fn notice(&mut self, cmd: &str, kind: MacroNoticeKind) {
+        self.notices.push(MacroNotice {
+            cmd: cmd.to_string(),
+            kind,
+        });
         if self.notices.len() > 32 {
             let excess = self.notices.len() - 32;
             self.notices.drain(..excess);
@@ -873,9 +892,9 @@ impl LiveProcessor {
         self.macro_gate.cancel(cmd);
     }
 
-    /// Drains pending macro notices ((command id, kind) pairs; the UI calls this every frame -> status bar
+    /// Drains pending macro notices (the UI calls this every frame -> status bar
     /// and log. Kinds: "reentry" = re-entry ignored / "cap" = concurrent instance limit reached).
-    pub fn drain_macro_notices(&mut self) -> Vec<(String, &'static str)> {
+    pub fn drain_macro_notices(&mut self) -> Vec<MacroNotice> {
         self.macro_gate.drain_notices()
     }
 
@@ -1941,7 +1960,8 @@ mod tests {
             "reaching the cap must raise one notice"
         );
         assert_eq!(
-            proc.macro_gate.notices[0].1, "cap",
+            proc.macro_gate.notices[0].kind,
+            MacroNoticeKind::Cap,
             "the notice kind must be the concurrency cap"
         );
         assert_eq!(
