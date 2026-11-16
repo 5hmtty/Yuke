@@ -28,9 +28,7 @@ pub(super) struct FrontEnd {
     pub(super) mel: Vec<Vec<f32>>,
     /// Absolute frame number of `mel[0]`
     pub(super) mel_base: usize,
-    /// Total absolute mel frames fed in
-    pub(super) mel_total: usize,
-    /// mel frames extracted (= `mel_total`)
+    /// Mel frames extracted so far (absolute count; the encoder pump position is `next_chunk`)
     pub(super) mel_fed: usize,
     /// Absolute frame where the next encoder block starts (step hop = 8)
     pub(super) next_chunk: usize,
@@ -47,7 +45,6 @@ impl FrontEnd {
             act_noise_floor: None,
             mel: Vec::new(),
             mel_base: 0,
-            mel_total: 0,
             mel_fed: 0,
             next_chunk: 0,
         }
@@ -64,7 +61,6 @@ impl FrontEnd {
         self.sample_buf.extend_from_slice(samples);
         self.feed_activity_frames(p);
         self.feed_mel_frames();
-        self.mel_total = self.mel_fed;
         self.trim_sample_buf();
         self.pump(enc, sink, false);
     }
@@ -100,7 +96,8 @@ impl FrontEnd {
         }
     }
 
-    /// Encoder pump: push one block once a full 29-frame chunk is available (step 8); at final, zero-pad the tail (processed_lens).
+    /// Encoder pump: push one block once a full 29-frame chunk is available (step 8); at final, zero-pad the
+    /// tail and hand the real length to the encoder (processed_lens), dropping anything shorter than 10 frames.
     pub(super) fn pump(
         &mut self,
         enc: &mut Encoder256,
@@ -109,37 +106,18 @@ impl FrontEnd {
     ) {
         let chunk_frames = enc.chunk_frames;
         loop {
-            let avail = self.mel_total;
-            if self.next_chunk + chunk_frames <= avail {
-                let s = self.next_chunk - self.mel_base;
-                let mut chunk = Array2::<f32>::zeros((chunk_frames, MEL_BINS));
-                for i in 0..chunk_frames {
-                    let row = &self.mel[s + i];
-                    for b in 0..MEL_BINS {
-                        chunk[[i, b]] = row[b];
-                    }
-                }
-                let start = self.next_chunk;
-                run_chunk_store(enc, sink.as_deref_mut(), &chunk, chunk_frames as i64, start);
-                self.next_chunk += 8; // fixed hop = 8
-            } else if final_flush && self.next_chunk < avail && avail >= 10 {
-                while self.next_chunk < avail {
-                    let n = (avail - self.next_chunk).min(chunk_frames);
-                    let s = self.next_chunk - self.mel_base;
-                    let mut chunk = Array2::<f32>::zeros((chunk_frames, MEL_BINS));
-                    for i in 0..n {
-                        let row = &self.mel[s + i];
-                        for b in 0..MEL_BINS {
-                            chunk[[i, b]] = row[b];
-                        }
-                    }
-                    let start = self.next_chunk;
-                    run_chunk_store(enc, sink.as_deref_mut(), &chunk, n as i64, start);
-                    self.next_chunk += 8; // fixed hop = 8
-                }
+            let avail = self.mel_fed; // absolute frame count fed in so far
+            let start = self.next_chunk;
+            let n = if start + chunk_frames <= avail {
+                chunk_frames
+            } else if final_flush && start < avail && avail >= 10 {
+                (avail - start).min(chunk_frames)
             } else {
                 break;
-            }
+            };
+            let chunk = self.fill_chunk(start, n, chunk_frames);
+            run_chunk_store(enc, sink.as_deref_mut(), &chunk, n as i64, start);
+            self.next_chunk += 8; // fixed hop = 8
             // mel trimming: the step (8) exceeds the in-block coverage (4), so consumed frames are never needed again
             let drop = self.next_chunk - self.mel_base;
             if drop > 4096 {
@@ -147,6 +125,18 @@ impl FrontEnd {
                 self.mel_base += drop;
             }
         }
+    }
+
+    /// Copy `n` mel frames starting at absolute frame `start` into a zero-padded encoder block.
+    fn fill_chunk(&self, start: usize, n: usize, chunk_frames: usize) -> Array2<f32> {
+        let s = start - self.mel_base;
+        let mut chunk = Array2::<f32>::zeros((chunk_frames, MEL_BINS));
+        for (i, row) in self.mel[s..s + n].iter().enumerate() {
+            for (b, &v) in row.iter().enumerate() {
+                chunk[[i, b]] = v;
+            }
+        }
+        chunk
     }
 
     /// Trim the activity grid to its retention window (absolute numbering is preserved in `act_base`).

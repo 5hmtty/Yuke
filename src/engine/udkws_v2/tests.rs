@@ -533,7 +533,7 @@ fn load_candidate_cmd_ids_merges_both_sources() {
 
 /// Front-end frame accounting: one 10 ms activity frame per 160 samples, one 25 ms mel frame per
 /// 160 samples, the 48 k-sample tail trim and the final tail flush. These are the numbers the
-/// streaming path depends on (`act_frames[n]` = activity of absolute frame n, `mel_total` = encoder
+/// streaming path depends on (`act_frames[n]` = activity of absolute frame n, `mel_fed` = encoder
 /// pump position), so they are pinned here before the front end is moved into its own type.
 #[test]
 fn front_end_frame_accounting_and_trim() {
@@ -553,7 +553,7 @@ fn front_end_frame_accounting_and_trim() {
         "no head trimming below the 30 s window"
     );
     assert_eq!(
-        eng.front.mel_total, 398,
+        eng.front.mel_fed, 398,
         "a 400-sample mel frame starts every 160 samples"
     );
     assert!(
@@ -572,27 +572,30 @@ fn front_end_frame_accounting_and_trim() {
     );
     assert_eq!(eng.front.next_chunk % 8, 0, "the pump advances on hop 8");
     assert!(
-        eng.front.next_chunk + eng.enc.chunk_frames > eng.front.mel_total,
-        "no full 29-frame chunk is pending (next_chunk={} mel_total={})",
+        eng.front.next_chunk + eng.enc.chunk_frames > eng.front.mel_fed,
+        "no full 29-frame chunk is pending (next_chunk={} mel_fed={})",
         eng.front.next_chunk,
-        eng.front.mel_total
+        eng.front.mel_fed
     );
 
     // Final flush: a short session (0.25 s) has no full chunk while streaming, but finish() zero-pads
-    // the tail and pushes it, so the pump runs past mel_total. Same engine, fresh front end
+    // the tail and pushes it, so the pump runs past mel_fed. Same engine, fresh front end
     // (one fewer ONNX session to tear down when the test process exits).
     let mut tail = eng;
     tail.front = FrontEnd::new();
     for _ in 0..25 {
         tail.push_samples(&block); // 4000 samples -> 23 mel frames
     }
-    assert_eq!(tail.front.mel_total, 23);
-    assert_eq!(tail.front.next_chunk, 0, "23 < 29 frames: nothing is pushed yet");
+    assert_eq!(tail.front.mel_fed, 23);
+    assert_eq!(
+        tail.front.next_chunk, 0,
+        "23 < 29 frames: nothing is pushed yet"
+    );
     tail.finish();
     assert!(
-        tail.front.next_chunk > tail.front.mel_total,
-        "finish() must flush the tail (next_chunk={} mel_total={})",
+        tail.front.next_chunk > tail.front.mel_fed,
+        "finish() must flush the tail (next_chunk={} mel_fed={})",
         tail.front.next_chunk,
-        tail.front.mel_total
+        tail.front.mel_fed
     );
 }
