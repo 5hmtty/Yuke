@@ -599,3 +599,89 @@ fn front_end_frame_accounting_and_trim() {
         tail.front.mel_fed
     );
 }
+
+/// Construction from a real (synthetic) recording, end to end: marker -> command set -> cache miss ->
+/// template build -> `NucleiState`. Pins the invariants the UI relies on:
+/// * `exp_nuclei[i] >= 1`;
+/// * a sequence template exists exactly when the command is multi-nucleus (a half-stale state cannot be built);
+/// * the second construction (cache path) reproduces the first (build path) bit for bit.
+#[test]
+fn construction_builds_nuclei_state_and_the_cache_reproduces_it() {
+    if !repo_encoder().exists() {
+        println!("skipped (the repository has no encoder under assets/model)");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("viq_v2_construct_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("command_recordings")).unwrap();
+    std::fs::copy(repo_encoder(), dir.join("encoder-v2-chunk-8.int8.onnx")).unwrap();
+    std::fs::write(dir.join("embed_proto_v2.json"), r#"{"tap": {}}"#).unwrap();
+    // Two-character phrase: the upper bound on expected nuclei comes from here (no commands.json -> 1).
+    std::fs::write(
+        dir.join("commands.json"),
+        r#"{"commands":{"tap":{"phrase":"打开"}}}"#,
+    )
+    .unwrap();
+    write_test_wav(&dir.join("command_recordings").join("tap_act_20261116_120000.wav"));
+
+    let md = dir.to_str().unwrap();
+    let built = Engine::from_model_dir(md, &[] as &[String]).unwrap();
+    assert_eq!(built.cmds(), ["tap"], "the marker key is the command set");
+    let nuc = built.nuc.as_ref().expect("one command => nuclei state");
+    assert_eq!(nuc.templates.cents.len(), 1);
+    assert_eq!(
+        nuc.templates.cents[0].len(),
+        built.enc.out_dim,
+        "each centroid is one encoder embedding"
+    );
+    let e = nuc.templates.exp_nuclei[0];
+    assert!(e >= 1, "expected nuclei is at least 1 (got {e})");
+    assert_eq!(
+        nuc.templates.seq_tmpl[0].is_some(),
+        e >= 2,
+        "a sequence template exists exactly when the command is multi-nucleus (exp_nuclei={e})"
+    );
+    assert!(
+        dir.join("nuclei_templates_v2.json.enc").exists(),
+        "a cache miss must write the cache back"
+    );
+
+    // Cache path: same construction again, templates must be reproduced bit for bit.
+    let cached = Engine::from_model_dir(md, &[] as &[String]).unwrap();
+    let cn = cached.nuc.as_ref().expect("nuclei state");
+    assert_eq!(cn.templates.exp_nuclei, nuc.templates.exp_nuclei);
+    assert_eq!(
+        cn.templates.char_dur_prior.to_bits(),
+        nuc.templates.char_dur_prior.to_bits(),
+        "the cached prior must match the on-the-fly value bit for bit"
+    );
+    assert_eq!(
+        cn.templates.cents[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        nuc.templates.cents[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        "the cached centroid must match the on-the-fly value bit for bit"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Mono 16 kHz PCM16 two-burst "word" (0.1 s silence, 0.18 s tone, 0.06 s pause, 0.18 s tone,
+/// 0.08 s silence). The template builder needs an energy contrast: a flat tone has no active rows.
+fn write_test_wav(path: &std::path::Path) {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec).expect("create test wav");
+    let mut i = 0usize;
+    for (secs, amp) in [(0.10f32, 0.0f32), (0.18, 0.3), (0.06, 0.0), (0.18, 0.3), (0.08, 0.0)] {
+        let n = (16000.0 * secs) as usize;
+        for _ in 0..n {
+            let v = amp * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16000.0).sin();
+            w.write_sample((v * 32767.0) as i16).expect("write sample");
+            i += 1;
+        }
+    }
+    w.finalize().expect("finalize test wav");
+}

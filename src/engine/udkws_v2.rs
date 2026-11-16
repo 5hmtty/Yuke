@@ -9,6 +9,7 @@ use ndarray::{Array, Array1, Array2, IxDyn};
 use std::collections::HashMap;
 
 mod align;
+mod construct;
 mod counter;
 mod front;
 mod hold;
@@ -522,126 +523,21 @@ impl Engine {
     }
 
     /// Production entry: overrides the settings-page parameters explicitly, so rebuilding the engine applies them.
+    ///
+    /// Five steps, each named: read the template marker, load the encoder, intersect the command sets,
+    /// apply the overrides, build the nuclei state (see `construct`).
     pub fn from_model_dir_with(
         model_dir: &str,
         cmd_names: &[String],
         ov: &EngineOverrides,
     ) -> anyhow::Result<Self> {
-        let path = std::path::Path::new(model_dir).join("embed_proto_v2.json");
-        let raw: HashMap<String, HashMap<String, Vec<f32>>> = if !path.exists() {
-            eprintln!(
-                "[engine] no pronunciation templates yet; recognition starts once pronunciations are registered"
-            );
-            HashMap::new()
-        } else {
-            let content = crate::crypto::read_text_auto(&path).with_context(|| {
-                format!(
-                    "failed to read embed_proto_v2.json: {} (run gen-embed-proto-v2 first)",
-                    path.display()
-                )
-            })?;
-            serde_json::from_str(&content).with_context(|| "failed to parse embed_proto_v2.json")?
-        };
+        let marker = construct::read_marker(model_dir)?;
         let mut enc = Encoder256::load_best(model_dir)
             .with_context(|| format!("failed to load the v2 encoder (model_dir={model_dir})"))?;
-        // Template commands = file keys ∩ enabled commands (empty = whole file, name-sorted for determinism)
-        let wanted: Vec<String> = if cmd_names.is_empty() {
-            let mut all: Vec<String> = raw.keys().cloned().collect();
-            all.sort();
-            all
-        } else {
-            cmd_names.to_vec()
-        };
-        let mut cmds: Vec<String> = Vec::new();
-        for name in &wanted {
-            if raw.contains_key(name) {
-                cmds.push(name.clone());
-            }
-        }
-        if cmds.is_empty() && raw.is_empty() {
-            // v2-only first run with no commands: a missing template file or an empty object {} still constructs a 0-command engine
-            // safely (gate and UI handle zero commands naturally); registering pronunciations (gen_embed_proto*) applies on reload.
-        } else if cmds.is_empty() {
-            let mut have: Vec<String> = raw.keys().cloned().collect();
-            have.sort();
-            anyhow::bail!(
-                "embed_proto_v2.json has no usable command template (none of the enabled commands {wanted:?} appears in the covered set {have:?};\
-                 usually the recordings are not classified per command or the templates were never generated -- regenerate that command's template on the Commands tab,\
-                 or run gen-embed-proto-v2 for a full rebuild)"
-            );
-        }
+        let cmds = construct::select_commands(&marker, cmd_names)?;
         let mut p = EngineParams::default();
         ov.apply_to(&mut p);
-        let nuc = if cmds.is_empty() {
-            None
-        } else {
-            let cr_dir = std::path::Path::new(model_dir).join("command_recordings");
-            // Expected nucleus count for sequence templates: with n >= 2 use the
-            // median nucleus count per recording (closer to real segmentation); n == 1 or no sequence -> fall back to the phrase syllable count
-            // (phrase_syllable_upper, missing -> 1 = no merging, the conservative direction).
-            let phrase_cap: Vec<usize> = cmds
-                .iter()
-                .map(|c| phrase_syllable_upper(model_dir, c))
-                .collect();
-            // "Multi-pronunciation" explicit override: None = derive from templates, Some(false) = force a single nucleus
-            let multi_ov: Vec<Option<bool>> = cmds
-                .iter()
-                .map(|c| crate::config::multi_override(model_dir, c))
-                .collect();
-            let built = crate::nuclei_cache::load_or_build(
-                &mut enc, &cr_dir, &cmds, model_dir, p.k, p.act_db,
-            )
-            .map(|(cents, prior, _med_rows, seqs, exps, _stats)| {
-                let exp_nuclei = cmds
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        let ph = phrase_cap[i];
-                        let auto = if exps[i] >= 2 && !seqs[i].recs.is_empty() {
-                            ph.max(exps[i])
-                        } else if exps[i] >= 1 {
-                            exps[i]
-                        } else {
-                            ph.max(1)
-                        };
-                        crate::config::apply_multi_override(auto, multi_ov[i])
-                    })
-                    .collect();
-                let seq_tmpl = seqs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        (multi_ov[i] != Some(false)
-                            && phrase_cap[i] >= 2
-                            && s.n >= 2
-                            && !s.recs.is_empty())
-                        .then(|| s)
-                    })
-                    .collect();
-                NucleiState {
-                    p: NucleiParams::from_v2(&p),
-                    templates: NucleiTemplates {
-                        cents,
-                        char_dur_prior: prior,
-                        exp_nuclei,
-                        seq_tmpl,
-                    },
-                    st8: St8Accum::new(),
-                    single_durs: Vec::new(),
-                    refr_until_pf: 0,
-                    mode: NucleiMode::Live(LiveNuclei::new(cmds.len())),
-                }
-            });
-            enc.reset_state();
-            let n = built.with_context(|| {
-                format!("failed to build the syllable-nucleus templates (model_dir={model_dir})")
-            })?;
-            eprintln!(
-                "[engine] syllable-nucleus counting enabled: commands {:?} syllable-length prior {:.2}s (offline finish is a full pass; live is causal)",
-                cmds, n.templates.char_dur_prior
-            );
-            Some(n)
-        };
+        let nuc = construct::build_nuclei_state(&mut enc, model_dir, &cmds, &p)?;
         eprintln!(
             "[engine] engine enabled: encoder={} out_dim={} K={} min_conf={} refr={}s gate>={} commands {:?}",
             enc.src_path
@@ -660,7 +556,6 @@ impl Engine {
                 .map(|v| v == "1")
                 .unwrap_or(false)
         });
-        let auto_adjusted = false;
         Ok(Engine {
             enc,
             p,
@@ -672,7 +567,7 @@ impl Engine {
             nuc,
             auto_gate_on,
             auto_next_frame: 0,
-            auto_adjusted,
+            auto_adjusted: false,
         })
     }
 
