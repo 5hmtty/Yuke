@@ -25,12 +25,8 @@ impl Engine {
                 break; // Activity frames not ready yet (they advance before mel, so this does not happen in practice)
             }
             live.st8_seen += 1;
-            // Same-command adaptive merge hole (rows): effective once the rolling median character length has >= 2 samples (same rule as the offline slow path)
-            let gap = median_of(&nuc.single_durs)
-                .filter(|_| nuc.single_durs.len() >= 2)
-                .map(|m| m.max(nuc.p.merge_gap_sec))
-                .unwrap_or(nuc.p.merge_gap_sec);
-            let max_hole = (gap / 0.08).floor() as usize;
+            // Same-command adaptive merge hole (rows), recomputed per row because single_durs changes on burst close
+            let max_hole = merge_hole_rows(&nuc.p, &nuc.single_durs);
             live.hold.begin_row();
             for ci in 0..nuc.templates.cents.len() {
                 if live.routes.get(ci).copied() == Some(Route::Hold) {
@@ -43,19 +39,7 @@ impl Engine {
                             (g + 1) - hb,
                             &nuc.templates.cents[ci],
                         );
-                        let mut s = 0.0f64;
-                        for j in (g + 1 - hw)..(g + 1) {
-                            for f in (8 * j)..(8 * j + 8) {
-                                if act
-                                    .get(f.saturating_sub(self.act_base))
-                                    .copied()
-                                    .unwrap_or(false)
-                                {
-                                    s += 1.0;
-                                }
-                            }
-                        }
-                        let gate = s / (8 * hw) as f64;
+                        let gate = window_gate(act, self.act_base, g, hw);
                         live.hold.step(ci, g, cosv, gate);
                     }
                     continue;
@@ -71,21 +55,7 @@ impl Engine {
                         (g + 1) - hb,
                         &nuc.templates.cents[ci],
                     );
-                    let mut s = 0.0f64;
-                    for j in (g + 1 - w)..(g + 1) {
-                        for f in (8 * j)..(8 * j + 8) {
-                            // Re-base after head trimming: absolute frame number -> relative index
-                            // (the trim base is always <= the gating window's left edge 8×(st8_seen+1−w), so this cannot go out of bounds)
-                            if act
-                                .get(f.saturating_sub(self.act_base))
-                                .copied()
-                                .unwrap_or(false)
-                            {
-                                s += 1.0;
-                            }
-                        }
-                    }
-                    let gate = s / (8 * w) as f64;
+                    let gate = window_gate(act, self.act_base, g, w);
                     let valid = gate >= nuc.p.gate_frac;
                     // Floor increment (step-equivalent to floor_track_nuclei: valid-frame updates and silence decay)
                     let q = if valid {
@@ -175,215 +145,59 @@ impl Engine {
         if final_flush {
             live.hold.force_release("finish");
         }
-        let env_end = live.env_base + live.env.len();
-        let mut new_nuclei: Vec<(usize, f64)> = Vec::new();
-        if let Some(bst) = live.burst.as_mut() {
-            let lo = bst.a10.max(live.env_base);
-            if bst.counted_upto < lo {
-                bst.counted_upto = lo;
-            }
-            while bst.counted_upto + 2 <= env_end.saturating_sub(1) {
-                let i = bst.counted_upto;
-                let (a, b) = smooth_window_bounds(i, live.env_base);
-                let x = live.env[a - live.env_base..=b - live.env_base]
-                    .iter()
-                    .sum::<f64>()
-                    / ((b - a + 1) as f64);
-                bst.counted_upto += 1;
-                bst.counter.feed(i, x);
-                new_nuclei.extend(bst.counter.emitted.drain(..));
-            }
-            bst.n_nuclei += new_nuclei.len();
-        }
+        let mut new_nuclei = live.feed_burst_counter();
         // Burst close: all runs closed + activity silent for > 0.3 s (or finish / 2-stall timeout) -> emit pending candidates plus single-character duration evidence
-        let any_open = live.runs.iter().any(|r| r.open.is_some());
-        let burst_expired = live.burst.as_ref().map_or(false, |b| {
-            nuc.p.burst_max_frames > 0
-                && env_end >= 31
-                && env_end - 1 >= b.a10 + nuc.p.burst_max_frames
-        });
-        let close_now = if live.burst.is_some() {
-            if burst_expired {
-                true
-            } else {
-                !any_open && {
-                    let quiet =
-                        env_end >= 31 && live.last_act_frame + nuc.p.burst_gap_frames < env_end - 1;
-                    final_flush || quiet
-                }
-            }
-        } else {
-            false
-        };
-        if close_now {
-            let mut bst = live.burst.take().unwrap();
-            if nuclei_diag_on() {
-                eprintln!(
-                    "[nlive] burst close a10={} n={}{}",
-                    bst.a10,
-                    bst.n_nuclei,
-                    if burst_expired {
-                        " (closed by timeout)"
-                    } else {
-                        ""
-                    }
-                );
-            }
-            live.consumed_watermark = live.consumed_watermark.max(bst.counted_upto);
-            live.sess_q = std::mem::take(&mut bst.counter.sess_q); // Quantiles move back, persisting across bursts
-            bst.counter.close();
-            let flushed = bst.counter.emitted.drain(..).collect::<Vec<_>>();
-            if bst.n_nuclei + flushed.len() == 1 && live.last_act_frame > bst.a10 {
-                // Single-character plateau evidence (burst energy duration) -> rolling median (same source as the slow merge rule)
-                nuc.single_durs
-                    .push((live.last_act_frame - bst.a10) as f64 * 0.01);
-                if nuc.single_durs.len() > 24 {
-                    nuc.single_durs.remove(0);
-                }
-            }
-            new_nuclei.extend(flushed);
-        }
+        new_nuclei.extend(live.close_burst_if_ready(&nuc.p, &mut nuc.single_durs, final_flush));
         // -- 3) per-nucleus identity (centred-window raw cosine argmax across all commands; same as offline finish_nuclei) --
         // Nuclei whose window tail rows are not flushed are held first (judged only once g1 <= flushed rows; finish forces it),
         // keeping the identity window as long as replay's -- otherwise pooled_cos returns −1 on an empty window and argmax degenerates to cmd0.
-        if !new_nuclei.is_empty() {
-            // Nuclei are queued with their burst sequence number (the grouping id; they belong to the current or just-closed burst)
-            let bseq = live.burst_seq;
-            live.pending_ident
-                .extend(new_nuclei.drain(..).map(|(pf, h)| (pf, h, bseq)));
-        }
-        if !live.pending_ident.is_empty() {
-            let rows_flushed = nuc.st8.abs_len();
-            let hb = nuc.st8.head_base;
-            let mut ready_until = 0usize;
-            for (k, (pf, _h, _s)) in live.pending_ident.iter().enumerate() {
-                let tau = *pf as f64 * 0.01;
-                let g1 =
-                    round_half_even((tau + nuc.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
-                if !final_flush && g1 > rows_flushed {
-                    break; // Preserve order: while the head is incomplete, everything waits
-                }
-                ready_until = k + 1;
-            }
-            let emit_frame = env_end.saturating_sub(1);
-            let emit_ctx = EmitCtx {
-                exp: &nuc.templates.exp_nuclei,
-                seq: &nuc.templates.seq_tmpl,
-                min_conf: nuc.p.min_conf,
-                force_dtw: false,
-                diag: nuclei_diag_on(),
-                cmds: &self.cmds,
-            };
-            let dim = nuc.templates.cents.first().map(|c| c.len()).unwrap_or(0);
-            let diag_ident = diag_ident_on();
-            for (pf, _h, bseq) in live.pending_ident[..ready_until].iter() {
-                let tau = *pf as f64 * 0.01;
-                let g0 =
-                    round_half_even((tau - nuc.p.ident_back_sec - 0.04) / 0.08).max(0) as usize;
-                let mut g1 =
-                    round_half_even((tau + nuc.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
-                if final_flush {
-                    g1 = g1.min(rows_flushed).max(g0 + 1); // Forced decision on a truncated window (no more rows arrive)
-                }
-                let mut best = (-1.0f64, 0usize);
-                let mut second = -1.0f64;
-                for (ci, cent) in nuc.templates.cents.iter().enumerate() {
-                    let c = pooled_cos(
-                        &nuc.st8.cs,
-                        g0.saturating_sub(hb),
-                        g1.saturating_sub(hb),
-                        cent,
-                    );
-                    if c > best.0 {
-                        second = best.0;
-                        best = (c, ci);
-                    } else if c > second {
-                        second = c;
-                    }
-                }
-                if diag_ident {
-                    eprintln!(
-                        "[nlive-ident] pf={pf} bseq={bseq} cmd={cmd_i}({name}) best={best:.4} second={second:.4} min_conf={mc:.4} {verdict}",
-                        pf = pf,
-                        bseq = bseq,
-                        cmd_i = best.1,
-                        name = self.cmds.get(best.1).map(String::as_str).unwrap_or("?"),
-                        best = best.0,
-                        second = second,
-                        mc = nuc.p.min_conf,
-                        verdict = if best.0 < nuc.p.min_conf {
-                            "reject-minconf"
-                        } else {
-                            "full-ok"
-                        },
-                    );
-                }
-                if best.0 < nuc.p.min_conf {
-                    self.rejected = self.rejected.saturating_add(1);
-                    continue;
-                }
-                push_diag_capped(&mut live.diag, (*pf, emit_frame, best.1, best.0));
-                let nuc_j = NucJudged {
-                    pf: *pf,
-                    cmd: best.1,
-                    score: best.0,
-                    start: (tau - 0.04) as f32,
-                    end: (tau + 0.04) as f32,
-                    emb: window_embedding(
-                        &nuc.st8.cs,
-                        g0.saturating_sub(hb),
-                        g1.saturating_sub(hb),
-                        dim,
-                    )
-                    .unwrap_or_default(),
-                };
-                stage_append(
-                    &emit_ctx,
-                    &mut live.stage,
-                    *bseq,
-                    nuc_j,
-                    &mut self.accepted,
-                    nuc.p.refr_pf,
-                    &mut nuc.refr_until_pf,
-                );
-            }
-            live.pending_ident.drain(..ready_until);
-        }
+        let mut sink = LiveSink {
+            accepted: &mut self.accepted,
+            rejected: &mut self.rejected,
+            refr_until_pf: &mut nuc.refr_until_pf,
+        };
+        live.judge_identities(
+            &nuc.p,
+            &nuc.templates,
+            &nuc.st8,
+            &self.cmds,
+            &mut sink,
+            new_nuclei,
+            final_flush,
+        );
         // Grouped-path moment c: the staged burst is closed and all its nuclei are judged -> emit the remainder (including the last group).
         // Checked separately (not inside the ident block): after a burst closes pending_ident may already be empty,
         // so that poll sees no identity decision and a missed check would delay the last group until the next burst.
         // (a new burst not yet open, or a different sequence number, both count as "closed"; pending_ident's ordering guarantees "judged")
-        let stage_closed_all_judged = match &live.stage {
-            Some((sid, list)) => {
-                !list.is_empty()
-                    && live.burst.as_ref().map(|b| b.seq) != Some(*sid)
-                    && !live.pending_ident.iter().any(|(_, _, s)| s == sid)
-            }
-            None => false,
-        };
-        if stage_closed_all_judged {
-            if let Some((_, list)) = live.stage.take() {
-                let emit_ctx = EmitCtx {
-                    exp: &nuc.templates.exp_nuclei,
-                    seq: &nuc.templates.seq_tmpl,
-                    min_conf: nuc.p.min_conf,
-                    force_dtw: false,
-                    diag: nuclei_diag_on(),
-                    cmds: &self.cmds,
-                };
-                flush_stage_run(
-                    &emit_ctx,
-                    &list,
-                    &mut self.accepted,
-                    nuc.p.refr_pf,
-                    &mut nuc.refr_until_pf,
-                );
-            }
-        }
+        live.flush_closed_stage(&nuc.p, &nuc.templates, &self.cmds, &mut sink);
     }
 }
 pub(super) fn smooth_window_bounds(i: usize, env_base: usize) -> (usize, usize) {
     (i.saturating_sub(2).max(env_base), i + 2)
+}
+
+/// Same-command adaptive merge hole (rows): effective once the rolling median character length has >= 2 samples
+/// (same rule as the offline slow path).
+fn merge_hole_rows(p: &NucleiParams, single_durs: &[f64]) -> usize {
+    let gap = median_of(single_durs)
+        .filter(|_| single_durs.len() >= 2)
+        .map(|m| m.max(p.merge_gap_sec))
+        .unwrap_or(p.merge_gap_sec);
+    (gap / 0.08).floor() as usize
+}
+
+/// Activity fraction over the last `rows` plateau rows ending at g. Re-base after head trimming: absolute frame number ->
+/// relative index (the trim base is always <= the gating window's left edge 8×(g+1−rows), so this cannot go out of bounds).
+fn window_gate(act: &[bool], act_base: usize, g: usize, rows: usize) -> f64 {
+    let mut s = 0.0f64;
+    for j in (g + 1 - rows)..(g + 1) {
+        for f in (8 * j)..(8 * j + 8) {
+            if act.get(f.saturating_sub(act_base)).copied().unwrap_or(false) {
+                s += 1.0;
+            }
+        }
+    }
+    s / (8 * rows) as f64
 }
 
 /// live burst start: from the plateau start frame, expand left to an activity hole wider than gap frames (the left half of burst_bounds, causal version;
@@ -435,6 +249,13 @@ pub(super) fn run_update(r: &mut RunState, g: usize, mask: bool, max_hole: usize
 }
 
 /// Frame-level sustained-hold matcher (parrot-style: no segmentation, no peaks).
+
+/// Mutable outputs shared by the identity and stage-flush phases (everything else is read-only or lives in LiveNuclei).
+struct LiveSink<'a> {
+    accepted: &'a mut Vec<Accepted>,
+    rejected: &'a mut u64,
+    refr_until_pf: &'a mut usize,
+}
 
 /// Live causal path state (advances only when streaming=true; the offline full path never touches it)
 pub(super) struct LiveNuclei {
@@ -501,6 +322,245 @@ impl LiveNuclei {
     pub(super) fn set_routes(&mut self, routes: &[Route]) {
         self.routes = routes.to_vec();
         self.hold.reset();
+    }
+
+    /// Feed every newly available envelope frame through the open burst's counter; returns the nuclei that emitted.
+    /// Does not trim `env`, so the caller can recompute `env_base + env.len()` after this for the same value.
+    fn feed_burst_counter(&mut self) -> Vec<(usize, f64)> {
+        let env_end = self.env_base + self.env.len();
+        let mut new_nuclei: Vec<(usize, f64)> = Vec::new();
+        if let Some(bst) = self.burst.as_mut() {
+            let lo = bst.a10.max(self.env_base);
+            if bst.counted_upto < lo {
+                bst.counted_upto = lo;
+            }
+            while bst.counted_upto + 2 <= env_end.saturating_sub(1) {
+                let i = bst.counted_upto;
+                let (a, b) = smooth_window_bounds(i, self.env_base);
+                let x = self.env[a - self.env_base..=b - self.env_base]
+                    .iter()
+                    .sum::<f64>()
+                    / ((b - a + 1) as f64);
+                bst.counted_upto += 1;
+                bst.counter.feed(i, x);
+                new_nuclei.extend(bst.counter.emitted.drain(..));
+            }
+            bst.n_nuclei += new_nuclei.len();
+        }
+        new_nuclei
+    }
+
+    /// Close the open burst when every run is closed and activity has been silent for > 0.3 s (or finish /
+    /// burst_max_frames timeout); returns the candidates flushed at close plus single-character duration evidence.
+    fn close_burst_if_ready(
+        &mut self,
+        p: &NucleiParams,
+        single_durs: &mut Vec<f64>,
+        final_flush: bool,
+    ) -> Vec<(usize, f64)> {
+        let env_end = self.env_base + self.env.len();
+        let any_open = self.runs.iter().any(|r| r.open.is_some());
+        let burst_expired = self.burst.as_ref().map_or(false, |b| {
+            p.burst_max_frames > 0 && env_end >= 31 && env_end - 1 >= b.a10 + p.burst_max_frames
+        });
+        let close_now = if self.burst.is_some() {
+            if burst_expired {
+                true
+            } else {
+                !any_open && {
+                    let quiet =
+                        env_end >= 31 && self.last_act_frame + p.burst_gap_frames < env_end - 1;
+                    final_flush || quiet
+                }
+            }
+        } else {
+            false
+        };
+        if !close_now {
+            return Vec::new();
+        }
+        let mut bst = self.burst.take().unwrap();
+        if nuclei_diag_on() {
+            eprintln!(
+                "[nlive] burst close a10={} n={}{}",
+                bst.a10,
+                bst.n_nuclei,
+                if burst_expired {
+                    " (closed by timeout)"
+                } else {
+                    ""
+                }
+            );
+        }
+        self.consumed_watermark = self.consumed_watermark.max(bst.counted_upto);
+        self.sess_q = std::mem::take(&mut bst.counter.sess_q); // Quantiles move back, persisting across bursts
+        bst.counter.close();
+        let flushed = bst.counter.emitted.drain(..).collect::<Vec<_>>();
+        if bst.n_nuclei + flushed.len() == 1 && self.last_act_frame > bst.a10 {
+            // Single-character plateau evidence (burst energy duration) -> rolling median (same source as the slow merge rule)
+            single_durs.push((self.last_act_frame - bst.a10) as f64 * 0.01);
+            if single_durs.len() > 24 {
+                single_durs.remove(0);
+            }
+        }
+        flushed
+    }
+
+    /// Per-nucleus identity: centred-window raw cosine argmax across all commands (same as offline finish_nuclei).
+    /// Nuclei are queued with the burst sequence number and judged in order; a nucleus whose window tail rows are not
+    /// flushed yet is held (final_flush forces it), keeping the identity window as long as replay's.
+    fn judge_identities(
+        &mut self,
+        p: &NucleiParams,
+        templates: &NucleiTemplates,
+        st8: &St8Accum,
+        cmds: &[String],
+        sink: &mut LiveSink<'_>,
+        mut new_nuclei: Vec<(usize, f64)>,
+        final_flush: bool,
+    ) {
+        if !new_nuclei.is_empty() {
+            // Nuclei are queued with their burst sequence number (the grouping id; they belong to the current or just-closed burst)
+            let bseq = self.burst_seq;
+            self.pending_ident
+                .extend(new_nuclei.drain(..).map(|(pf, h)| (pf, h, bseq)));
+        }
+        if !self.pending_ident.is_empty() {
+            let rows_flushed = st8.abs_len();
+            let hb = st8.head_base;
+            let mut ready_until = 0usize;
+            for (k, (pf, _h, _s)) in self.pending_ident.iter().enumerate() {
+                let tau = *pf as f64 * 0.01;
+                let g1 =
+                    round_half_even((tau + p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
+                if !final_flush && g1 > rows_flushed {
+                    break; // Preserve order: while the head is incomplete, everything waits
+                }
+                ready_until = k + 1;
+            }
+            let emit_frame = (self.env_base + self.env.len()).saturating_sub(1);
+            let emit_ctx = EmitCtx {
+                exp: &templates.exp_nuclei,
+                seq: &templates.seq_tmpl,
+                min_conf: p.min_conf,
+                force_dtw: false,
+                diag: nuclei_diag_on(),
+                cmds,
+            };
+            let dim = templates.cents.first().map(|c| c.len()).unwrap_or(0);
+            let diag_ident = diag_ident_on();
+            for (pf, _h, bseq) in self.pending_ident[..ready_until].iter() {
+                let tau = *pf as f64 * 0.01;
+                let g0 =
+                    round_half_even((tau - p.ident_back_sec - 0.04) / 0.08).max(0) as usize;
+                let mut g1 =
+                    round_half_even((tau + p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
+                if final_flush {
+                    g1 = g1.min(rows_flushed).max(g0 + 1); // Forced decision on a truncated window (no more rows arrive)
+                }
+                let mut best = (-1.0f64, 0usize);
+                let mut second = -1.0f64;
+                for (ci, cent) in templates.cents.iter().enumerate() {
+                    let c = pooled_cos(
+                        &st8.cs,
+                        g0.saturating_sub(hb),
+                        g1.saturating_sub(hb),
+                        cent,
+                    );
+                    if c > best.0 {
+                        second = best.0;
+                        best = (c, ci);
+                    } else if c > second {
+                        second = c;
+                    }
+                }
+                if diag_ident {
+                    eprintln!(
+                        "[nlive-ident] pf={pf} bseq={bseq} cmd={cmd_i}({name}) best={best:.4} second={second:.4} min_conf={mc:.4} {verdict}",
+                        pf = pf,
+                        bseq = bseq,
+                        cmd_i = best.1,
+                        name = cmds.get(best.1).map(String::as_str).unwrap_or("?"),
+                        best = best.0,
+                        second = second,
+                        mc = p.min_conf,
+                        verdict = if best.0 < p.min_conf {
+                            "reject-minconf"
+                        } else {
+                            "full-ok"
+                        },
+                    );
+                }
+                if best.0 < p.min_conf {
+                    *sink.rejected = sink.rejected.saturating_add(1);
+                    continue;
+                }
+                push_diag_capped(&mut self.diag, (*pf, emit_frame, best.1, best.0));
+                let nuc_j = NucJudged {
+                    pf: *pf,
+                    cmd: best.1,
+                    score: best.0,
+                    start: (tau - 0.04) as f32,
+                    end: (tau + 0.04) as f32,
+                    emb: window_embedding(
+                        &st8.cs,
+                        g0.saturating_sub(hb),
+                        g1.saturating_sub(hb),
+                        dim,
+                    )
+                    .unwrap_or_default(),
+                };
+                stage_append(
+                    &emit_ctx,
+                    &mut self.stage,
+                    *bseq,
+                    nuc_j,
+                    &mut *sink.accepted,
+                    p.refr_pf,
+                    &mut *sink.refr_until_pf,
+                );
+            }
+            self.pending_ident.drain(..ready_until);
+        }
+    }
+
+    /// Grouped-path moment c: the staged burst is closed (a new burst not yet open, or a different sequence number)
+    /// and all its nuclei are judged (pending_ident preserves order) -> emit the remainder, including the last group.
+    fn flush_closed_stage(
+        &mut self,
+        p: &NucleiParams,
+        templates: &NucleiTemplates,
+        cmds: &[String],
+        sink: &mut LiveSink<'_>,
+    ) {
+        let stage_closed_all_judged = match &self.stage {
+            Some((sid, list)) => {
+                !list.is_empty()
+                    && self.burst.as_ref().map(|b| b.seq) != Some(*sid)
+                    && !self.pending_ident.iter().any(|(_, _, s)| s == sid)
+            }
+            None => false,
+        };
+        if !stage_closed_all_judged {
+            return;
+        }
+        if let Some((_, list)) = self.stage.take() {
+            let emit_ctx = EmitCtx {
+                exp: &templates.exp_nuclei,
+                seq: &templates.seq_tmpl,
+                min_conf: p.min_conf,
+                force_dtw: false,
+                diag: nuclei_diag_on(),
+                cmds,
+            };
+            flush_stage_run(
+                &emit_ctx,
+                &list,
+                &mut *sink.accepted,
+                p.refr_pf,
+                &mut *sink.refr_until_pf,
+            );
+        }
     }
 }
 
