@@ -430,7 +430,6 @@ pub struct Engine {
     enc: Encoder256,
     p: EngineParams,
     cmds: Vec<String>,
-    streaming: bool,
 
     // -- mel frame stream (encoder input) --
     mel: Vec<Vec<f32>>, // Unconsumed mel frames (80-dim); origin = mel_base
@@ -461,6 +460,18 @@ pub struct Engine {
     /// Frame number of the next tick (10 ms grid, driven by the audio clock; replay-live reproduces it offline).
     auto_next_frame: usize,
     auto_adjusted: bool,
+}
+
+/// Which path owns the engine. Derived from `nuc` -- there is no separate mode flag to keep in sync:
+/// no nuclei state means no commands, otherwise the nuclei mode decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunMode {
+    /// No commands: audio is still consumed (activity frames are trimmed) but nothing is decided.
+    Idle,
+    /// Replay / offline: accumulate, decide once at finish.
+    Replay,
+    /// Live causal path.
+    Live,
 }
 
 fn nuclei_diag_on() -> bool {
@@ -668,7 +679,6 @@ impl Engine {
             enc,
             p,
             cmds,
-            streaming: true,
             mel: Vec::new(),
             mel_base: 0,
             mel_total: 0,
@@ -710,10 +720,21 @@ impl Engine {
     }
 
     /// live (true) / offline (false) mode; tests set offline mode via set_replay_mode.
+    /// The mode lives in the nuclei state (see `RunMode`); a zero-command engine has nowhere to put it.
     pub fn set_streaming(&mut self, v: bool) {
-        self.streaming = v;
         if let Some(nuc) = self.nuc.as_mut() {
             nuc.set_mode(v);
+        }
+    }
+
+    /// The path this engine currently runs (single source of truth for `poll` / `finish`).
+    fn run_mode(&self) -> RunMode {
+        match &self.nuc {
+            None => RunMode::Idle,
+            Some(nuc) => match &nuc.mode {
+                NucleiMode::Offline(_) => RunMode::Replay,
+                NucleiMode::Live(_) => RunMode::Live,
+            },
         }
     }
 
@@ -721,7 +742,7 @@ impl Engine {
         (self.enc.chunk_frames, 8)
     }
     pub fn is_streaming(&self) -> bool {
-        self.streaming
+        self.run_mode() == RunMode::Live
     }
     pub fn cmds(&self) -> &[String] {
         &self.cmds
@@ -1017,30 +1038,32 @@ impl Engine {
 
     pub fn finish(&mut self) {
         self.pump(true);
-        if self.nuc.is_none() {
-            return;
-        }
-        if self.streaming {
-            self.advance_nuclei_live(true);
-            return;
-        }
-        if let Err(e) = self.finish_nuclei() {
-            eprintln!("[engine] syllable-nucleus counting finalisation failed: {e:#}");
+        match self.run_mode() {
+            RunMode::Idle => {}
+            RunMode::Live => self.advance_nuclei_live(true),
+            RunMode::Replay => {
+                if let Err(e) = self.finish_nuclei() {
+                    eprintln!("[engine] syllable-nucleus counting finalisation failed: {e:#}");
+                }
+            }
         }
     }
 
     pub fn poll(&mut self) -> Vec<Trigger> {
-        if !self.streaming {
-            return Vec::new();
-        }
-        if self.nuc.is_none() {
+        match self.run_mode() {
             // A zero-command engine still receives audio, so act_frames must still be trimmed to avoid unbounded growth.
-            self.housekeeping_nuclei_live();
-            return Vec::new();
+            RunMode::Idle => {
+                self.housekeeping_nuclei_live();
+                Vec::new()
+            }
+            // Replay decides once at finish(); polling has nothing to advance.
+            RunMode::Replay => Vec::new(),
+            RunMode::Live => {
+                self.advance_nuclei_live(false);
+                self.housekeeping_nuclei_live();
+                self.take_ready()
+            }
         }
-        self.advance_nuclei_live(false);
-        self.housekeeping_nuclei_live();
-        self.take_ready()
     }
 
     /// Drain ready triggers (ascending by t)
@@ -3553,7 +3576,6 @@ mod tests {
         let mut centroid = vec![0.0f32; 256];
         centroid[0] = 1.0;
         eng.cmds = vec!["tap".to_string()];
-        eng.streaming = true;
         eng.nuc = Some(NucleiState {
             p: NucleiParams {
                 // Pinned: NucleiParams::default() reads VIQ_* for these three.
@@ -3617,6 +3639,40 @@ mod tests {
             .expect("nuclei state")
             .st8
             .feed_chunk(28, Vec::new(), 260);
+    }
+
+    /// Entry-point dispatch: `poll` is a no-op outside live mode, and a zero-command engine still trims
+    /// act_frames (it receives audio but never decides).
+    #[test]
+    fn poll_dispatch_follows_run_mode() {
+        let mut eng = live_golden_engine(1, 25);
+        assert!(
+            eng.is_streaming(),
+            "a freshly built engine runs the live path"
+        );
+        eng.set_streaming(false);
+        assert!(!eng.is_streaming(), "replay mode must report not streaming");
+        assert!(
+            eng.poll().is_empty(),
+            "replay mode must not advance the live path"
+        );
+        eng.set_streaming(true);
+        assert!(
+            eng.is_streaming(),
+            "switching back must restore the live path"
+        );
+
+        eng.nuc = None; // 0-command engine
+        eng.act_frames = vec![true; 5000];
+        assert!(
+            eng.poll().is_empty(),
+            "an engine without commands never emits triggers"
+        );
+        assert_eq!(
+            eng.act_frames.len(),
+            3000,
+            "act_frames must still be trimmed without commands"
+        );
     }
 
     /// Single nucleus: plateau rows + envelope peak -> one counter emission (held, then released) ->

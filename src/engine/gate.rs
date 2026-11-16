@@ -961,13 +961,10 @@ impl LiveProcessor {
             return Ok(());
         }
         while self.clock.try_advance() {
-            // Only the live (streaming) path polls streaming triggers; replay finalisation goes through the CLI's Engine::finish
-            let trigs = self
-                .v2
-                .as_mut()
-                .filter(|v| v.is_streaming())
-                .map(|v| v.poll())
-                .unwrap_or_default();
+            // `poll` decides by itself whether this mode has anything to advance: live advances, replay and the
+            // zero-command case return empty (the latter still trims activity frames). Replay finalisation goes
+            // through the CLI's Engine::finish.
+            let trigs = self.v2.as_mut().map(|v| v.poll()).unwrap_or_default();
             let holds = self
                 .v2
                 .as_mut()
