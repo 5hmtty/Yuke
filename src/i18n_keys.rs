@@ -304,6 +304,8 @@ pub mod k {
     pub const UI_BADGE_TEMPLATE_MISSING: &str = "ui_badge_template_missing";
     /// ● Voice template ready
     pub const UI_BADGE_TEMPLATE_READY: &str = "ui_badge_template_ready";
+    /// 语键
+    pub const UI_BRAND_MARK: &str = "ui_brand_mark";
     /// ＋ Add action
     pub const UI_BTN_ADD_ACTION: &str = "ui_btn_add_action";
     /// Back

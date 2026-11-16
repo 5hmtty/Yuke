@@ -1044,13 +1044,33 @@ impl ViqApp {
                                         t(k::UI_HINT_MACRO_KEY)
                                     };
                                     let mut param = rows[i].param.clone();
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(&mut param)
-                                            .hint_text(param_hint)
-                                            .background_color(theme::FIELD_BG)
-                                    .margin(egui::Margin::symmetric(8, 6))
-                                            .desired_width(120.0),
-                                    );
+                                    let invalid = !macro_row_valid(&rows[i]);
+                                    ui.scope(|ui| {
+                                        if invalid {
+                                            // Colour the field's own border red instead of
+                                            // drawing a second ring inside it.
+                                            let stroke =
+                                                egui::Stroke::new(1.0, theme::DANGER);
+                                            let visuals = ui.visuals_mut();
+                                            visuals.selection.stroke = stroke;
+                                            for w in [
+                                                &mut visuals.widgets.noninteractive,
+                                                &mut visuals.widgets.inactive,
+                                                &mut visuals.widgets.hovered,
+                                                &mut visuals.widgets.active,
+                                                &mut visuals.widgets.open,
+                                            ] {
+                                                w.bg_stroke = stroke;
+                                            }
+                                        }
+                                        let _ = ui.add(
+                                            egui::TextEdit::singleline(&mut param)
+                                                .hint_text(param_hint)
+                                                .background_color(theme::FIELD_BG)
+                                                .margin(egui::Margin::symmetric(8, 6))
+                                                .desired_width(120.0),
+                                        );
+                                    });
                                     rows[i].param = param;
                                     let cap_target = format!("__macro_{i}__");
                                     let capturing_this = self.capture_key_for.as_deref()
@@ -1064,14 +1084,6 @@ impl ViqApp {
                                         ui.spinner();
                                     } else if ui.small_button("⌨").clicked() {
                                         self.capture_key_for = Some(cap_target);
-                                    }
-                                    if !macro_row_valid(&rows[i]) {
-                                        ui.painter().rect_stroke(
-                                            resp.rect,
-                                            3.0,
-                                            egui::Stroke::new(1.5, theme::DANGER),
-                                            egui::StrokeKind::Inside,
-                                        );
                                     }
                                     // Up/down move + remove (edit the buffer directly; collect then apply)
                                     ui.add_enabled_ui(i > 0, |ui| {
@@ -1503,59 +1515,104 @@ impl ViqApp {
                     ui.weak(t(k::UI_HINT_NO_OTHER_CMDS));
                 } else {
                     let list_h = 280.0;
-                    egui::ScrollArea::vertical()
-                        .id_salt("mutex_rows_scroll")
-                        .auto_shrink([false, false])
-                        .max_height(list_h)
-                        .show(ui, |ui| {
-                            egui::Grid::new("mutex_grid")
-                                .striped(true)
-                                .num_columns(4)
-                                .min_col_width(60.0)
-                                .show(ui, |ui| {
-                                    ui.weak(t(k::UI_TBL_EXCLUSIVE));
-                                    sort_header(
-                                        ui,
-                                        &t(k::UI_TBL_NAME),
-                                        MutexCol::Name,
-                                        &mut self.mutex_sort,
-                                    );
-                                    sort_header(
-                                        ui,
-                                        &t(k::UI_TBL_TRIGGER_MODE),
-                                        MutexCol::Mode,
-                                        &mut self.mutex_sort,
-                                    );
-                                    sort_header(
-                                        ui,
-                                        &t(k::UI_TBL_KEY_MAPPING),
-                                        MutexCol::Key,
-                                        &mut self.mutex_sort,
-                                    );
-                                    ui.end_row();
-                                    for r in &rows {
-                                        let mut on = self.mutex_edit.iter().any(|x| x == &r.id);
-                                        if widgets::checkbox(ui, &mut on, "").changed() {
-                                            self.mutex_edit.retain(|x| x != &r.id);
-                                            if on {
-                                                self.mutex_edit.push(r.id.clone());
-                                            }
+                    let table_w = 440.0_f32.min(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let pad = ((ui.available_width() - table_w) / 2.0).max(0.0);
+                        ui.add_space(pad);
+                        ui.vertical(|ui| {
+                            ui.set_width(table_w);
+                            ui.scope(|ui| {
+                                ui.style_mut().visuals.widgets.noninteractive.bg_stroke =
+                                    egui::Stroke::NONE;
+                                egui_extras::TableBuilder::new(ui)
+                                    .id_salt("mutex_table")
+                                    .striped(true)
+                                    .resizable(true)
+                                    .min_scrolled_height(60.0)
+                                    .max_scroll_height(list_h)
+                                    .cell_layout(egui::Layout::left_to_right(
+                                        egui::Align::Center,
+                                    ))
+                                    .column(egui_extras::Column::initial(40.0).at_least(36.0))
+                                    .column(
+                                        egui_extras::Column::remainder()
+                                            .at_least(100.0)
+                                            .clip(true),
+                                    )
+                                    .column(egui_extras::Column::initial(90.0).at_least(60.0))
+                                    .column(
+                                        egui_extras::Column::initial(110.0)
+                                            .at_least(70.0)
+                                            .clip(true),
+                                    )
+                                    .header(30.0, |mut header| {
+                                        header.col(|ui| {
+                                            ui.weak(t(k::UI_TBL_EXCLUSIVE));
+                                        });
+                                        header.col(|ui| {
+                                            sort_header(
+                                                ui,
+                                                &t(k::UI_TBL_NAME),
+                                                MutexCol::Name,
+                                                &mut self.mutex_sort,
+                                            );
+                                        });
+                                        header.col(|ui| {
+                                            sort_header(
+                                                ui,
+                                                &t(k::UI_TBL_TRIGGER_MODE),
+                                                MutexCol::Mode,
+                                                &mut self.mutex_sort,
+                                            );
+                                        });
+                                        header.col(|ui| {
+                                            sort_header(
+                                                ui,
+                                                &t(k::UI_TBL_KEY_MAPPING),
+                                                MutexCol::Key,
+                                                &mut self.mutex_sort,
+                                            );
+                                        });
+                                    })
+                                    .body(|mut body| {
+                                        for r in &rows {
+                                            body.row(30.0, |mut row| {
+                                                row.col(|ui| {
+                                                    let mut on =
+                                                        self.mutex_edit.iter().any(|x| x == &r.id);
+                                                    if widgets::checkbox(ui, &mut on, "").changed() {
+                                                        self.mutex_edit
+                                                            .retain(|x| x != &r.id);
+                                                        if on {
+                                                            self.mutex_edit.push(r.id.clone());
+                                                        }
+                                                    }
+                                                });
+                                                row.col(|ui| {
+                                                    ui.add(
+                                                        egui::Label::new(&r.display).truncate(),
+                                                    );
+                                                });
+                                                row.col(|ui| {
+                                                    if r.mode == "macro" {
+                                                        ui.weak(t(k::UI_OPT_MACRO));
+                                                    } else {
+                                                        ui.weak(mode_label(&r.mode));
+                                                    }
+                                                });
+                                                row.col(|ui| {
+                                                    if r.mode == "macro" || r.key.is_empty() {
+                                                        ui.weak("—");
+                                                    } else {
+                                                        ui.monospace(&r.key);
+                                                    }
+                                                });
+                                            });
                                         }
-                                        ui.label(&r.display);
-                                        if r.mode == "macro" {
-                                            ui.weak(t(k::UI_OPT_MACRO));
-                                        } else {
-                                            ui.weak(mode_label(&r.mode));
-                                        }
-                                        if r.mode == "macro" || r.key.is_empty() {
-                                            ui.weak("—");
-                                        } else {
-                                            ui.monospace(&r.key);
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
+                                    });
+                            });
                         });
+                    });
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {

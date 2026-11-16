@@ -33,6 +33,12 @@ pub fn setup_chinese_fonts(ctx: &egui::Context) {
             "../assets/fonts/Inter-Medium.ttf"
         ))),
     );
+    fonts.font_data.insert(
+        "wordmark".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/YukeWordmark.ttf"
+        ))),
+    );
     let mut has_cjk = false;
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
@@ -76,6 +82,10 @@ pub fn setup_chinese_fonts(ctx: &egui::Context) {
     if has_symbol {
         monospace.push("symbol".to_owned());
     }
+    fonts.families.insert(
+        egui::FontFamily::Name("wordmark".into()),
+        vec!["wordmark".to_owned()],
+    );
     ctx.set_fonts(fonts);
     FONT_MISSING.store(!has_cjk, std::sync::atomic::Ordering::Relaxed);
     if !has_cjk {

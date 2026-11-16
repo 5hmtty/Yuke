@@ -97,6 +97,12 @@ dependency tree (including transitive dependencies) is recorded in `Cargo.lock`.
   完整许可见 `assets/fonts/OFL.txt`（分发包内为 `licenses/Inter-OFL.txt`）。
   The HUD bundles Inter Medium under the SIL Open Font License 1.1; the full
   license text is in `assets/fonts/OFL.txt` (shipped as `licenses/Inter-OFL.txt`).
+- 左上角“语键”字标：**LXGW WenKai Light** 的两个字形子集（SIL Open Font License 1.1，
+  Copyright 2021-2026 LXGW / 霞鹜；保留字体名条款），已重命名为 `Yuke Wordmark`
+  以避开保留字体名。
+  文件 `assets/fonts/YukeWordmark.ttf`，许可见 `assets/fonts/OFL-LXGWWenKai.txt`。
+  The "语键" wordmark is a two-glyph subset of LXGW WenKai Light, renamed to
+  Yuke Wordmark; the subset is distributed under the SIL OFL 1.1.
 
 ## 6. 本项目许可 / This project's license
 

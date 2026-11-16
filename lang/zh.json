@@ -146,6 +146,7 @@
  "msg_warn_font_missing": "⚠ 未找到可用的中文字体，界面文字可能显示为方框",
  "msg_warn_zero_enabled": "警告：当前 0 个启用命令，开始识别（空转）",
  "ui_app_name": "语键",
+ "ui_brand_mark": "语键",
  "ui_app_name_ver": "语键 v{ver}",
  "ui_badge_template_missing": "● 发音模板未生成",
  "ui_badge_template_ready": "● 发音模板已生成",

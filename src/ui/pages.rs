@@ -42,6 +42,17 @@ pub(super) fn count_badge(ui: &mut egui::Ui, n: usize) {
         });
 }
 
+/// Sidebar wordmark: a two-glyph subset of LXGW WenKai Light, single ink colour.
+fn brand_wordmark(ui: &mut egui::Ui, size: f32) {
+    let family = egui::FontFamily::Name("wordmark".into());
+    ui.label(
+        egui::RichText::new(t(k::UI_BRAND_MARK))
+            .size(size)
+            .family(family)
+            .color(theme::TEXT),
+    );
+}
+
 fn lang_label(id: &str) -> String {
     match id {
         "zh" => "中文".to_string(),
@@ -114,15 +125,7 @@ impl ViqApp {
                 ui.add_space(2.0);
                 if collapsed {
                     ui.vertical_centered(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(t(k::UI_APP_NAME))
-                                    .size(14.0)
-                                    .strong()
-                                    .color(theme::TEXT),
-                            )
-                            .truncate(),
-                        );
+                        brand_wordmark(ui, 16.0);
                         ui.add_space(8.0);
                         if widgets::collapse_button(ui, true).clicked() {
                             self.sidebar_collapsed = false;
@@ -131,12 +134,7 @@ impl ViqApp {
                     ui.add_space(16.0);
                 } else {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(t(k::UI_APP_NAME))
-                                .size(17.0)
-                                .strong()
-                                .color(theme::TEXT),
-                        );
+                        brand_wordmark(ui, 22.0);
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {

@@ -146,6 +146,7 @@
  "msg_warn_font_missing": "⚠ No usable Chinese font found; UI text may show as boxes",
  "msg_warn_zero_enabled": "Warning: 0 commands enabled — recognition started (idle)",
  "ui_app_name": "Yuke",
+ "ui_brand_mark": "语键",
  "ui_app_name_ver": "Yuke v{ver}",
  "ui_badge_template_missing": "● Voice template not built",
  "ui_badge_template_ready": "● Voice template ready",
