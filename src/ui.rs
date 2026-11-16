@@ -3896,7 +3896,7 @@ mod tests {
     fn mute_passcode_key_clears_only_passcode() {
         let cmd = |k: &str| crate::config::Command {
             key: k.to_string(),
-            mode: "tap".to_string(),
+            mode: crate::config::CommandMode::Tap,
             hold_repeat_ms: 0,
             tap_hold_ms: 30,
         };

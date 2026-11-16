@@ -6,10 +6,12 @@
 //! - `features`: log-mel features, wav I/O, resampling
 //! - `nuclei_cache`: syllable-nucleus template cache (startup acceleration)
 //! - `proto_meta`: template input fingerprint (decides whether to rebuild at startup)
+//! - `plan`: per-command routing plan (the config-to-runtime projection the live path reads)
 
 pub mod auto_gate;
 pub mod features;
 pub mod gate;
 pub mod nuclei_cache;
+pub mod plan;
 pub mod proto_meta;
 pub mod udkws_v2;

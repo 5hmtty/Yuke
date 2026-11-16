@@ -109,11 +109,36 @@ pub fn judge_path_report(
     out
 }
 
+/// How a match responds. Parsed once here so nothing downstream compares mode strings
+/// (`mode == "toggle"` used to be decided at dispatch time, where a typo quietly took the tap path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandMode {
+    Tap,
+    Toggle,
+    /// Sustained hold: key down until release (see hold_repeat_ms for the repeat variant)
+    Hold,
+    /// Macro sequence: the key field is not used, macro_actions is
+    Macro,
+}
+
+impl CommandMode {
+    /// JSON string -> mode. An unknown or missing value is a tap, which is exactly what the
+    /// dispatcher's `unwrap_or_default()` used to produce for an unparsed mode.
+    pub fn parse(v: Option<&str>) -> Self {
+        match v {
+            Some("toggle") => CommandMode::Toggle,
+            Some("hold") => CommandMode::Hold,
+            Some("macro") => CommandMode::Macro,
+            _ => CommandMode::Tap,
+        }
+    }
+}
+
 /// Commands (how a match responds: key + mode)
 #[derive(Debug, Clone)]
 pub struct Command {
     pub key: String,
-    pub mode: String,
+    pub mode: CommandMode,
     /// Hold route only: 0 = keep the key down until release; > 0 = repeat-press
     /// at this interval (ms) while the hold is active.
     pub hold_repeat_ms: u32,
@@ -143,21 +168,36 @@ pub const MACRO_REENTRY_IGNORE: &str = "ignore";
 pub const MACRO_REENTRY_CONCURRENT: &str = "concurrent";
 pub const MACRO_REENTRY_INTERRUPT: &str = "interrupt";
 
-/// Normalize the macro re-entry policy: only the three literals are accepted; a missing field or unknown value -> ignore (backward compatible:
-/// old commands.json files without the field behave as before, and a typo is not fatal but silently falls back to the default, like mode).
-pub fn normalize_macro_reentry(v: Option<&str>) -> &'static str {
-    match v {
-        Some(MACRO_REENTRY_CONCURRENT) => MACRO_REENTRY_CONCURRENT,
-        Some(MACRO_REENTRY_INTERRUPT) => MACRO_REENTRY_INTERRUPT,
-        _ => MACRO_REENTRY_IGNORE,
+/// What a second trigger of the same macro command does while the first instance still runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reentry {
+    /// Keep the running instance and drop the new trigger
+    #[default]
+    Ignore,
+    /// The running instance continues to run (until the global instance cap)
+    Concurrent,
+    /// Cancel the running instance and start a new one
+    Interrupt,
+}
+
+impl Reentry {
+    /// Normalize the `macro_reentry` field: only the three literals are accepted; a missing field or
+    /// unknown value -> ignore (backward compatible: old commands.json files without the field behave
+    /// as before, and a typo is not fatal but silently falls back to the default, like mode).
+    pub fn parse(v: Option<&str>) -> Self {
+        match v {
+            Some(MACRO_REENTRY_CONCURRENT) => Reentry::Concurrent,
+            Some(MACRO_REENTRY_INTERRUPT) => Reentry::Interrupt,
+            _ => Reentry::Ignore,
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct MacroSpec {
     pub actions: Vec<MacroAction>,
-    /// Normalized re-entry policy (produced by normalize_macro_reentry; always one of three states)
-    pub reentry: String,
+    /// Normalized re-entry policy (produced by Reentry::parse; always one of three states)
+    pub reentry: Reentry,
 }
 
 fn macro_key_from_obj(
@@ -391,15 +431,10 @@ impl CommandConfig {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let mut mode = cfg
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tap")
-                    .to_string();
-                let reentry =
-                    normalize_macro_reentry(cfg.get("macro_reentry").and_then(|v| v.as_str()));
+                let mut mode = CommandMode::parse(cfg.get("mode").and_then(|v| v.as_str()));
+                let reentry = Reentry::parse(cfg.get("macro_reentry").and_then(|v| v.as_str()));
                 let mut macro_actions: Vec<MacroAction> = Vec::new();
-                if mode == "macro" {
+                if mode == CommandMode::Macro {
                     match cfg.get("macro") {
                         Some(mv) => match parse_macro_json(mv) {
                             Ok(a) if !a.is_empty() => macro_actions = a,
@@ -407,20 +442,20 @@ impl CommandConfig {
                                 eprintln!(
                                     "[config][WARN] command {name:?} has an empty macro array -- falling back to tap"
                                 );
-                                mode = "tap".to_string();
+                                mode = CommandMode::Tap;
                             }
                             Err(e) => {
                                 eprintln!(
                                     "[config][WARN] command {name:?} has an invalid macro configuration ({e}) -- falling back to tap"
                                 );
-                                mode = "tap".to_string();
+                                mode = CommandMode::Tap;
                             }
                         },
                         None => {
                             eprintln!(
                                 "[config][WARN] command {name:?} has mode=macro but no macro array -- falling back to tap"
                             );
-                            mode = "tap".to_string();
+                            mode = CommandMode::Tap;
                         }
                     }
                 }
@@ -428,8 +463,8 @@ impl CommandConfig {
                     name.clone(),
                     Command {
                         key,
-                        mode: mode.clone(),
-                        hold_repeat_ms: if mode == "hold" {
+                        mode,
+                        hold_repeat_ms: if mode == CommandMode::Hold {
                             cfg.get("hold_repeat_ms")
                                 .and_then(|v| v.as_u64())
                                 .map(|v| v.clamp(30, 2000) as u32)
@@ -449,7 +484,7 @@ impl CommandConfig {
                         name.clone(),
                         MacroSpec {
                             actions: macro_actions,
-                            reentry: reentry.to_string(),
+                            reentry,
                         },
                     );
                 }
@@ -659,21 +694,21 @@ mod tests {
         // Valid: mode stays macro and the actions are registered in macro_seqs
         let cfg = CommandConfig::from_values(mk_raw(Some(good))).unwrap();
         let c = cfg.commands.get("m").unwrap();
-        assert_eq!(c.mode, "macro");
+        assert_eq!(c.mode, CommandMode::Macro);
         assert_eq!(cfg.macro_seqs["m"].actions.len(), 3);
         // Missing array: falls back to tap, not registered
         let cfg = CommandConfig::from_values(mk_raw(None)).unwrap();
-        assert_eq!(cfg.commands["m"].mode, "tap");
+        assert_eq!(cfg.commands["m"].mode, CommandMode::Tap);
         assert!(cfg.macro_seqs.get("m").is_none());
         // Empty array: falls back to tap
         let cfg = CommandConfig::from_values(mk_raw(Some(serde_json::json!([])))).unwrap();
-        assert_eq!(cfg.commands["m"].mode, "tap");
+        assert_eq!(cfg.commands["m"].mode, CommandMode::Tap);
         // Invalid (unknown action): falls back to tap
         let cfg = CommandConfig::from_values(mk_raw(Some(
             serde_json::json!([{"action":"boom","key":"B"}]),
         )))
         .unwrap();
-        assert_eq!(cfg.commands["m"].mode, "tap");
+        assert_eq!(cfg.commands["m"].mode, CommandMode::Tap);
         assert!(cfg.macro_seqs.get("m").is_none());
         // A tap command carrying a macro array: takes no effect (not registered, mode unchanged)
         let mut raw = base_cfg();
@@ -681,7 +716,7 @@ mod tests {
             "enabled": true, "key": "C", "mode": "tap",
             "macro": [{"action":"down","key":"B"}],         });
         let cfg = CommandConfig::from_values(raw).unwrap();
-        assert_eq!(cfg.commands["t"].mode, "tap");
+        assert_eq!(cfg.commands["t"].mode, CommandMode::Tap);
         assert!(cfg.macro_seqs.get("t").is_none());
     }
 
@@ -738,23 +773,23 @@ mod tests {
         };
         // Missing field (old commands.json) = ignore, backward compatible
         let cfg = CommandConfig::from_values(mk_raw(None)).unwrap();
-        assert_eq!(cfg.macro_seqs["m"].reentry, "ignore");
+        assert_eq!(cfg.macro_seqs["m"].reentry, Reentry::Ignore);
         assert_eq!(cfg.macro_seqs["m"].actions.len(), 1);
         // The three states are registered as-is
         for (raw_v, want) in [
-            ("concurrent", "concurrent"),
-            ("interrupt", "interrupt"),
-            ("ignore", "ignore"),
+            ("concurrent", Reentry::Concurrent),
+            ("interrupt", Reentry::Interrupt),
+            ("ignore", Reentry::Ignore),
         ] {
             let cfg = CommandConfig::from_values(mk_raw(Some(raw_v))).unwrap();
             assert_eq!(cfg.macro_seqs["m"].reentry, want, "macro_reentry={raw_v:?}");
         }
         // Invalid values normalize to ignore (not fatal, no fallback to tap)
         let cfg = CommandConfig::from_values(mk_raw(Some("boom"))).unwrap();
-        assert_eq!(cfg.macro_seqs["m"].reentry, "ignore");
-        assert_eq!(cfg.commands["m"].mode, "macro");
+        assert_eq!(cfg.macro_seqs["m"].reentry, Reentry::Ignore);
+        assert_eq!(cfg.commands["m"].mode, CommandMode::Macro);
         // The normalize function covers this case directly: None -> ignore
-        assert_eq!(normalize_macro_reentry(None), "ignore");
+        assert_eq!(Reentry::parse(None), Reentry::Ignore);
     }
 
     /// Macro text import validates line by line: valid lines parse, invalid lines come back with line number and reason (without aborting the import)

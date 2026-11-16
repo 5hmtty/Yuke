@@ -1,4 +1,5 @@
-use crate::config::CommandConfig;
+use crate::config::{CommandConfig, CommandMode, Reentry};
+use crate::engine::plan::CommandPlan;
 use crate::features::TARGET_SAMPLE_RATE;
 use crate::keys;
 use std::collections::HashMap;
@@ -348,32 +349,28 @@ impl MacroGate {
     }
 
     /// Re-entry policy check. Cancels the old instance under "interrupt"; finishes no effects otherwise.
-    fn decide(&mut self, cmd: &str, policy: &str) -> MacroRun {
+    fn decide(&mut self, cmd: &str, policy: Reentry) -> MacroRun {
         self.prune();
         match policy {
-            "concurrent" => {
+            Reentry::Concurrent => {
                 if self.active() >= MACRO_MAX_CONCURRENT {
                     self.notice(cmd, "cap");
                     MacroRun::RejectedCap
                 } else {
-                    MacroRun::Allowed {
-                        interrupted: false,
-                    }
+                    MacroRun::Allowed { interrupted: false }
                 }
             }
-            "interrupt" => {
+            Reentry::Interrupt => {
                 let interrupted = self.is_running(cmd);
                 self.cancel(cmd);
                 MacroRun::Allowed { interrupted }
             }
-            _ => {
+            Reentry::Ignore => {
                 if self.is_running(cmd) {
                     self.notice(cmd, "reentry");
                     MacroRun::IgnoredReentry
                 } else {
-                    MacroRun::Allowed {
-                        interrupted: false,
-                    }
+                    MacroRun::Allowed { interrupted: false }
                 }
             }
         }
@@ -456,10 +453,9 @@ impl MacroGate {
 }
 
 pub struct LiveProcessor {
-    command_to_key: HashMap<String, String>,
+    /// Per-command routing plans (config projection; see `engine::plan`)
+    plans: HashMap<String, CommandPlan>,
     judge_report: Vec<String>,
-    command_to_mode: HashMap<String, String>,
-    command_to_mutex: HashMap<String, Vec<String>>,
 
     // encoder block pacing (decided by the model)
     clock: BlockClock,
@@ -496,11 +492,7 @@ pub struct LiveProcessor {
     hold_key: Option<String>,
     hold_throttle: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     hold_suppressed: u64,
-    command_to_hold_repeat: HashMap<String, u32>,
-    command_to_tap_hold: HashMap<String, u32>,
 
-    command_to_macro: HashMap<String, Vec<crate::config::MacroAction>>,
-    command_to_reentry: HashMap<String, String>,
     diag_heartbeat: std::time::Instant,
     mute_beep_last: HashMap<String, i64>,
     /// Live macro instances, re-entry policy and UI notices (see `MacroGate`).
@@ -643,56 +635,7 @@ impl LiveProcessor {
         ov: crate::udkws_v2::EngineOverrides,
     ) -> Self {
         let gate = cfg.gate.clone();
-        let command_to_key = cfg
-            .commands
-            .iter()
-            .map(|(name, cmd)| (name.clone(), cmd.key.clone()))
-            .collect();
-        let command_to_mode: std::collections::HashMap<String, String> = cfg
-            .commands
-            .iter()
-            .map(|(name, cmd)| (name.clone(), cmd.mode.clone()))
-            .collect();
-        let command_to_macro: HashMap<String, Vec<crate::config::MacroAction>> = cfg
-            .macro_seqs
-            .iter()
-            .map(|(name, s)| (name.clone(), s.actions.clone()))
-            .collect();
-        let command_to_reentry: HashMap<String, String> = cfg
-            .macro_seqs
-            .iter()
-            .map(|(name, s)| (name.clone(), s.reentry.clone()))
-            .collect();
-        let command_to_hold_repeat: HashMap<String, u32> = cfg
-            .commands
-            .iter()
-            .map(|(name, c)| (name.clone(), c.hold_repeat_ms))
-            .collect();
-        let command_to_tap_hold: HashMap<String, u32> = cfg
-            .commands
-            .iter()
-            .map(|(name, c)| (name.clone(), c.tap_hold_ms))
-            .collect();
-        let mut command_to_mutex: HashMap<String, Vec<String>> = HashMap::new();
-        for (name, peers) in cfg.mutex_sets.iter() {
-            for p in peers {
-                if p == name {
-                    continue;
-                }
-                command_to_mutex
-                    .entry(name.clone())
-                    .or_default()
-                    .push(p.clone());
-                command_to_mutex
-                    .entry(p.clone())
-                    .or_default()
-                    .push(name.clone());
-            }
-        }
-        for v in command_to_mutex.values_mut() {
-            v.sort();
-            v.dedup();
-        }
+        let plans = crate::engine::plan::build(&cfg);
         let mut v2_error: Option<String> = None;
         let v2 = match model_dir {
             Some(md) => {
@@ -702,11 +645,7 @@ impl LiveProcessor {
                         let routes: Vec<(String, crate::udkws_v2::Route)> = names
                             .iter()
                             .map(|n| {
-                                let hold = cfg
-                                    .commands
-                                    .get(n)
-                                    .map(|c| c.mode == "hold")
-                                    .unwrap_or(false);
+                                let hold = plans.get(n).is_some_and(|p| p.is_hold());
                                 (
                                     n.clone(),
                                     if hold {
@@ -749,9 +688,7 @@ impl LiveProcessor {
             crate::config::judge_path_report(&enabled, &v2_cmds, v2.is_some())
         };
         LiveProcessor {
-            command_to_key,
-            command_to_mode,
-            command_to_mutex,
+            plans,
             judge_report,
             clock: BlockClock::new(chunk_frames, hop_frames),
             meter: InputMeter::new(gate.speech_energy_threshold),
@@ -774,11 +711,7 @@ impl LiveProcessor {
             hold_key: None,
             hold_throttle: None,
             hold_suppressed: 0,
-            command_to_hold_repeat,
-            command_to_tap_hold,
             diag_heartbeat: std::time::Instant::now(),
-            command_to_macro,
-            command_to_reentry,
             mute_beep_last: HashMap::new(),
             macro_gate: MacroGate::new(),
             live_streaming: true,
@@ -866,9 +799,33 @@ impl LiveProcessor {
         ));
     }
 
+    /// Key configured for a command ("" when the command has no plan: the engine only emits
+    /// configured commands, so this is the defensive path that used to be `unwrap_or_default()`).
+    fn cmd_key(&self, cmd: &str) -> String {
+        self.plans
+            .get(cmd)
+            .map(|p| p.key.clone())
+            .unwrap_or_default()
+    }
+
+    /// Mode the dispatcher can run (a toggle without a key / macro without actions is a tap)
+    fn cmd_mode(&self, cmd: &str) -> CommandMode {
+        self.plans
+            .get(cmd)
+            .map_or(CommandMode::Tap, CommandPlan::effective_mode)
+    }
+
+    /// Macro actions of a command (cloned: the launch path owns them)
+    fn cmd_macro_actions(&self, cmd: &str) -> Vec<crate::config::MacroAction> {
+        self.plans
+            .get(cmd)
+            .map(|p| p.macro_actions.clone())
+            .unwrap_or_default()
+    }
+
     fn release_mutex_peers(&mut self, cmd: &str, frame: i64) {
-        let peers: Vec<String> = match self.command_to_mutex.get(cmd) {
-            Some(v) if !v.is_empty() => v.clone(),
+        let peers: Vec<String> = match self.plans.get(cmd) {
+            Some(p) if !p.mutex_peers.is_empty() => p.mutex_peers.clone(),
             _ => return,
         };
         for p in peers {
@@ -1041,16 +998,12 @@ impl LiveProcessor {
                     ));
                     continue;
                 }
-                let key = self.command_to_key.get(&e.cmd).cloned().unwrap_or_default();
+                let key = self.cmd_key(&e.cmd);
                 if key.is_empty() {
                     continue;
                 }
                 self.release_mutex_peers(&e.cmd, frame);
-                let repeat = self
-                    .command_to_hold_repeat
-                    .get(&e.cmd)
-                    .copied()
-                    .unwrap_or(0);
+                let repeat = self.plans.get(&e.cmd).map_or(0, |p| p.hold_repeat_ms);
                 if repeat == 0 {
                     if self.emit_keys {
                         keys::key_down(&key);
@@ -1183,33 +1136,14 @@ impl LiveProcessor {
             if self.veto.active() && !toggle_release && !self.passed_veto(&tg) {
                 continue;
             }
-            let key = self
-                .command_to_key
-                .get(&tg.cmd)
-                .cloned()
-                .unwrap_or_default();
+            let key = self.cmd_key(&tg.cmd);
             let frame =
                 ((tg.start_sec as f64) * 100.0 / self.clock.hop_frames() as f64).round() as i64;
-            let mut mode = self
-                .command_to_mode
-                .get(&tg.cmd)
-                .cloned()
-                .unwrap_or_default();
-            if mode == "toggle" && key.is_empty() {
-                mode = "tap".into();
-            }
-            if mode == "macro"
-                && self
-                    .command_to_macro
-                    .get(&tg.cmd)
-                    .map_or(true, |a| a.is_empty())
-            {
-                mode = "tap".into();
-            }
+            let mode = self.cmd_mode(&tg.cmd);
             // Trigger log display string (tap/toggle = key name; macro = one line for the whole {macro} of N actions, so action-by-action does not flood it)
             let mut disp_key = key.clone();
-            match mode.as_str() {
-                "toggle" => {
+            match mode {
+                CommandMode::Toggle => {
                     self.release_mutex_peers(&tg.cmd, frame);
                     if let Some(held) = self.toggle_held.remove(&tg.cmd) {
                         // Second trigger -> release (reverse-release semantics live in keys::key_up)
@@ -1242,10 +1176,11 @@ impl LiveProcessor {
                     }
                     // Both count as one trigger (keypress_count is incremented once in the shared tail)
                 }
-                "macro" => {
-                    let policy = crate::config::normalize_macro_reentry(
-                        self.command_to_reentry.get(&tg.cmd).map(String::as_str),
-                    );
+                CommandMode::Macro => {
+                    let policy = self
+                        .plans
+                        .get(&tg.cmd)
+                        .map_or(Reentry::Ignore, |p| p.reentry);
                     let interrupted = match self.macro_gate.decide(&tg.cmd, policy) {
                         MacroRun::Allowed { interrupted } => interrupted,
                         MacroRun::IgnoredReentry => {
@@ -1269,11 +1204,7 @@ impl LiveProcessor {
                         ));
                     }
                     self.release_mutex_peers(&tg.cmd, frame);
-                    let actions = self
-                        .command_to_macro
-                        .get(&tg.cmd)
-                        .cloned()
-                        .unwrap_or_default();
+                    let actions = self.cmd_macro_actions(&tg.cmd);
                     // One line for the whole trigger (the execution thread does not push per-action key_events, avoiding log floods)
                     self.key_events.push((
                         frame,
@@ -1304,7 +1235,9 @@ impl LiveProcessor {
                     );
                     continue;
                 }
-                _ => {
+                // Tap and Hold both press the key here: a hold command's sustained path is
+                // emit_hold_events, and a hold trigger reaching this point is treated as a tap.
+                CommandMode::Tap | CommandMode::Hold => {
                     self.release_mutex_peers(&tg.cmd, frame);
                     if !key.is_empty() {
                         self.key_events.push((
@@ -1318,8 +1251,7 @@ impl LiveProcessor {
                             if self.live_streaming {
                                 let k = key.clone();
                                 let hold_ms =
-                                    self.command_to_tap_hold.get(&tg.cmd).copied().unwrap_or(30)
-                                        as u64;
+                                    self.plans.get(&tg.cmd).map_or(30, |p| p.tap_hold_ms) as u64;
                                 std::thread::Builder::new()
                                     .name("tap-key".into())
                                     .spawn(move || {
@@ -1364,7 +1296,7 @@ impl LiveProcessor {
 
     /// Command name list (UI)
     pub fn commands(&self) -> Vec<String> {
-        self.command_to_key.keys().cloned().collect()
+        self.plans.keys().cloned().collect()
     }
 
     /// Decision-path diagnostics (UI and live log; see config::judge_path_report)
