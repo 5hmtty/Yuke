@@ -388,3 +388,117 @@ pub(super) fn plateau_curve(
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// regions_from_mask: gap splitting and merging plus minimum-duration rejection
+    #[test]
+    fn regions_merge_and_min_dur() {
+        // 10 rows at 0.08 s each: segment 1 = [0,3) (3 rows = 0.24 s); the 2-row hole (0.16 s) < 0.30 s -> merged with segment 2;
+        // segment 2 = [5,8); then a large hole -> segment 3 = [20,21) (1 row = 0.08 s < 0.12 s) is dropped
+        let mut mask = vec![false; 30];
+        for i in 0..3 {
+            mask[i] = true;
+        }
+        for i in 5..8 {
+            mask[i] = true;
+        }
+        mask[20] = true;
+        let regs = regions_from_mask(&mask, 0.08, 0.30, 0.12);
+        assert_eq!(
+            regs,
+            vec![(0, 8)],
+            "a 0.16 s hole (< 0.30 s) should merge, short segment dropped"
+        );
+    }
+
+    /// burst_bounds: a 0.4 s activity hole splits bursts; a hole midpoint snaps to the nearest active frame
+    #[test]
+    fn burst_bounds_split_at_hole() {
+        let mut act = vec![false; 200];
+        for i in 10..30 {
+            act[i] = true;
+        } // 0.10~0.30s
+        for i in 70..90 {
+            act[i] = true;
+        } // 0.70-0.90 s (hole 0.40 s > 0.30 s)
+        let (a, b) = burst_bounds(&act, 20, 30);
+        assert_eq!((a, b), (10, 30), "a 0.4 s hole must split the burst");
+        let (a2, b2) = burst_bounds(&act, 80, 30);
+        assert_eq!((a2, b2), (70, 90));
+        let (a3, b3) = burst_bounds(&act, 50, 30);
+        assert_eq!(
+            (a3, b3),
+            (70, 90),
+            "the midpoint of a hole should snap to the burst containing the nearest active frame"
+        );
+    }
+
+    /// floor_track_nuclei: the first valid value starts at −Δ; during silence it decays towards q_last − sil_drop
+    #[test]
+    fn floor_nuclei_first_segment_and_silence() {
+        let mut curve = vec![INVALID; 10];
+        curve.extend(vec![0.5; 40]);
+        curve.extend(vec![INVALID; 100]);
+        let mut valid = vec![false; 10];
+        valid.extend(vec![true; 40]);
+        valid.extend(vec![false; 100]);
+        let q = floor_track_nuclei(
+            &curve,
+            &valid,
+            0.20,
+            37.5,
+            0.09,
+            0.15,
+            1.0 - (-0.2f64).exp(),
+        );
+        assert!(
+            (q[10] - (0.5 - 0.09)).abs() < 1e-12,
+            "at the first valid frame the floor should be x - delta"
+        );
+        // On a constant valid segment the floor creeps towards x at rate a_up (asymmetric): 40 rows -> 0.41+0.09·0.645 ≈ 0.468
+        assert!(
+            (q[49] - 0.4682).abs() < 5e-3,
+            "during a constant segment the floor climbs slowly, q[49]={}",
+            q[49]
+        );
+        // During silence it decays towards q_last−0.15 = 0.468−0.15 ≈ 0.318 (essentially there after 100 rows)
+        assert!(
+            q[149] < q[49] - 0.14,
+            "during silence the floor should decay toward q_last - 0.15, q[149]={}",
+            q[149]
+        );
+        assert!(q[149] > q[49] - 0.16);
+    }
+
+    /// Speaking-rate adaptive group merging: a same-command plateau gap below 1× the median character length merges, above it stays separate
+    #[test]
+    fn adaptive_same_cmd_merge_rule() {
+        let mut mask = vec![false; 100];
+        for i in 10..14 {
+            mask[i] = true;
+        }
+        for i in 20..24 {
+            mask[i] = true;
+        } // gap of 6 rows = 0.48 s
+        let regs = regions_from_mask(&mask, 0.08, 0.30, 0.12);
+        assert_eq!(regs.len(), 2, "baseline 0.30 s: no merge");
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        let max_hole = (0.50f64 / 0.08).floor() as usize; // median char length 0.50 s -> 1x rule
+        for (a, b) in regs {
+            if let Some(last) = merged.last_mut() {
+                if a - last.1 <= max_hole {
+                    last.1 = b;
+                    continue;
+                }
+            }
+            merged.push((a, b));
+        }
+        assert_eq!(
+            merged,
+            vec![(10, 24)],
+            "a 0.48 s gap < 1x char length 0.50 s -> merge as the same command continuing"
+        );
+    }
+}

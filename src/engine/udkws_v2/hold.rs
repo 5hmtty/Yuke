@@ -201,3 +201,75 @@ impl HoldState {
         std::mem::take(&mut self.events)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hold_opens_after_confirmation_and_releases_on_silence() {
+        let mut h = hold_for_test(1);
+        h.begin_row();
+        h.step(0, 0, 0.7, 1.0);
+        h.row_end(0);
+        assert!(h.take_events().is_empty(), "one row is not enough");
+        h.begin_row();
+        h.step(0, 1, 0.7, 1.0);
+        h.row_end(1);
+        let ev = h.take_events();
+        assert_eq!(ev.len(), 1);
+        assert!(ev[0].down);
+        assert_eq!(ev[0].cmd, 0);
+        // Keep the hold alive while the score stays high.
+        h.begin_row();
+        h.step(0, 2, 0.7, 1.0);
+        h.row_end(2);
+        assert!(h.take_events().is_empty());
+        // Three silent rows -> release.
+        for g in 3..6 {
+            h.begin_row();
+            h.step(0, g, 0.0, 0.0);
+            h.row_end(g);
+        }
+        let ev = h.take_events();
+        assert_eq!(ev.len(), 1);
+        assert!(!ev[0].down);
+        assert_eq!(ev[0].reason, "silence");
+    }
+
+    #[test]
+    fn hold_picks_the_highest_score_and_is_single_active() {
+        let mut h = hold_for_test(2);
+        h.begin_row();
+        h.step(0, 0, 0.65, 1.0);
+        h.step(1, 0, 0.9, 1.0);
+        h.row_end(0);
+        h.begin_row();
+        h.step(0, 1, 0.65, 1.0);
+        h.step(1, 1, 0.9, 1.0);
+        h.row_end(1);
+        let ev = h.take_events();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].cmd, 1, "the higher score wins");
+        // The other command cannot open while one is active.
+        h.begin_row();
+        h.step(0, 2, 0.95, 1.0);
+        h.row_end(2);
+        assert!(h.take_events().is_empty());
+        h.force_release("finish");
+        let ev = h.take_events();
+        assert_eq!(ev.len(), 1);
+        assert!(!ev[0].down);
+    }
+
+    fn hold_for_test(n: usize) -> HoldState {
+        let mut h = HoldState::new(n);
+        h.p.win_rows = 3;
+        h.p.confirm_rows = 2;
+        h.p.trigger_conf = 0.6;
+        h.p.release_conf = 0.4;
+        h.p.release_rows = 3;
+        h.p.max_hold_rows = 100;
+        h.p.gate_frac = 0.5;
+        h
+    }
+}

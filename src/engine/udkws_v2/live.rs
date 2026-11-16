@@ -642,3 +642,86 @@ pub(super) fn push_diag_capped(
         diag.drain(..excess);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// run_update: opening runs, closing holes, same-command merging and dropping short runs (the incremental regions_from_mask)
+    #[test]
+    fn run_update_open_close_merge() {
+        let mut r = RunState::default();
+        // Run [10,13): 4 valid rows
+        for g in 10..14 {
+            run_update(&mut r, g, true, 3, 2);
+        }
+        assert_eq!(r.open, Some((10, 13)));
+        // A 3-row hole (<= max_hole): no close
+        for g in 14..17 {
+            run_update(&mut r, g, false, 3, 2);
+        }
+        assert_eq!(r.open, Some((10, 13)));
+        // The 4th hole row > max_hole -> close as prev
+        run_update(&mut r, 17, false, 3, 2);
+        assert_eq!(r.open, None);
+        assert_eq!(r.prev, Some((10, 14)));
+        // A gap <= max_hole opens again -> merge, keeping the original start; a larger gap -> a new start
+        run_update(&mut r, 17, true, 3, 2);
+        assert_eq!(r.open, Some((10, 17)));
+        assert_eq!(r.prev, None);
+        run_update(&mut r, 30, false, 3, 2);
+        run_update(&mut r, 31, false, 3, 2);
+        run_update(&mut r, 32, false, 3, 2);
+        run_update(&mut r, 33, false, 3, 2);
+        assert_eq!(r.prev, Some((10, 18)));
+        run_update(&mut r, 40, true, 3, 2);
+        assert_eq!(
+            r.open,
+            Some((40, 40)),
+            "a gap > max_hole should open a new run"
+        );
+        // A short run (1 row) closes -> dropped (prev keeps the old segment)
+        run_update(&mut r, 41, false, 3, 2);
+        run_update(&mut r, 42, false, 3, 2);
+        run_update(&mut r, 43, false, 3, 2);
+        run_update(&mut r, 44, false, 3, 2);
+        assert_eq!(r.prev, Some((10, 18)), "a 1-row run should be dropped");
+    }
+
+    #[test]
+    fn smooth_window_bounds_no_underflow_at_session_start() {
+        assert_eq!(smooth_window_bounds(0, 0), (0, 2));
+        assert_eq!(smooth_window_bounds(1, 0), (0, 3));
+        assert_eq!(smooth_window_bounds(2, 0), (0, 4));
+        // The normal path (i >= 2) matches the original expression bit for bit; the env_base > 0 clamp is unchanged
+        assert_eq!(smooth_window_bounds(105, 0), (103, 107));
+        assert_eq!(smooth_window_bounds(10, 8), (8, 12));
+        let env = vec![-40.0f64; 105];
+        let env_base = 0usize;
+        let env_end = env_base + env.len();
+        let mut counted_upto = 0usize; // = a10.max(consumed_watermark) = 0
+        let mut n = 0usize;
+        while counted_upto + 2 <= env_end.saturating_sub(1) {
+            let i = counted_upto;
+            let (a, b) = smooth_window_bounds(i, env_base);
+            let x = env[a - env_base..=b - env_base].iter().sum::<f64>() / ((b - a + 1) as f64);
+            counted_upto += 1;
+            let _ = x;
+            n += 1;
+        }
+        assert_eq!(
+            counted_upto,
+            env_end - 2,
+            "consumption should advance to the start of the last window"
+        );
+        assert_eq!(n, env_end - 2, "each frame is consumed exactly once");
+        // Short-window semantics: i=0 uses a window of 3 (0..=2), i=1 uses 4, and i >= 2 uses 5
+        assert_eq!(
+            smooth_window_bounds(0, 0).1 - smooth_window_bounds(0, 0).0 + 1,
+            3
+        );
+        assert_eq!(
+            smooth_window_bounds(1, 0).1 - smooth_window_bounds(1, 0).0 + 1,
+            4
+        );
+    }
+}

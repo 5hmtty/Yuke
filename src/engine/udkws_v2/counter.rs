@@ -363,3 +363,417 @@ impl LiveCounter {
         self.release_held();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::test_support::synthetic_env;
+    #[test]
+    fn live_counter_absorb_timeout_releases_cluster() {
+        let piecewise = |pts: &[(f64, f64)]| -> Vec<f64> {
+            let n = pts.last().map(|p| p.0).unwrap_or(0.0) as usize + 30;
+            (0..n)
+                .map(|i| {
+                    let t = i as f64;
+                    let seg = pts.windows(2).find(|w| t >= w[0].0 && t < w[1].0);
+                    match seg {
+                        Some(w) => w[0].1 + (w[1].1 - w[0].1) * (t - w[0].0) / (w[1].0 - w[0].0),
+                        None => pts.last().map(|p| p.1).unwrap_or(-40.0),
+                    }
+                })
+                .collect()
+        };
+        // Peak@40 (0 dB) -> shallow valley@65 (−4.7) confirms early and enters the absorb domain -> a long in-band plateau (−2 dB, the valley never closes)
+        // -> strong peak@170 (+8 dB, 12.7 dB above the inter-cluster valley, >= 6, so it passes the tail-ripple check) (a second nucleus must be emitted after the timeout)
+        let env = piecewise(&[
+            (0.0, -40.0),
+            (40.0, 0.0),
+            (65.0, -4.7),
+            (80.0, -2.0),
+            (150.0, -3.0),
+            (170.0, 8.0),
+            (200.0, -40.0),
+            (260.0, -40.0),
+        ]);
+        // Timeout 30 frames (confirmation lands around 62-68, so it is released before frame 100)
+        let mut ctr = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        ctr.absorb_max_frames = 30;
+        feed_env_causal(&mut ctr, &env);
+        assert_eq!(
+            ctr.emitted.len(),
+            2,
+            "after cluster-close timeout a strong peak should emit a second nucleus, emitted={:?}",
+            ctr.emitted
+        );
+        // Contrast: timeout off (0 = off) -> the old behaviour holds, the absorb domain swallows the strong peak and only 1 nucleus is produced
+        let mut ctr0 = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        ctr0.absorb_max_frames = 0;
+        feed_env_causal(&mut ctr0, &env);
+        assert_eq!(
+            ctr0.emitted.len(),
+            1,
+            "with the timeout off the old absorb behavior should keep 1 nucleus, emitted={:?}",
+            ctr0.emitted
+        );
+    }
+
+    /// Synthetic envelope fed frame by frame: the nucleus count matches the full version and peak positions differ by <= 3 frames (the maximum phase shift of trailing vs centred smoothing)
+    #[test]
+    fn live_counter_matches_full_count_nuclei() {
+        for valley in [2.0f64, 6.0] {
+            // Four deep-valley bumps (valley depth >= 15 dB, spacing >= 0.30 s > the peak distance)
+            let env = synthetic_env(
+                &[
+                    (0.20, 0.0, 0.05),
+                    (0.50, -1.0, 0.05),
+                    (0.80, -2.0, 0.05),
+                    (1.10, -3.0, 0.05),
+                ],
+                1.5,
+            );
+            let (n_full, pk_full) = count_nuclei(&env, 0, env.len(), 99.0, 25.0, valley, 12, 5);
+            let mut ctr = LiveCounter::new(valley, 2.0, 12, 99.0, 25.0, false);
+            feed_env_causal(&mut ctr, &env);
+            assert_eq!(
+                ctr.emitted.len(),
+                n_full,
+                "deep valley 4 packets, valley={valley}"
+            );
+            for (p, q) in ctr.emitted.iter().zip(pk_full.iter()) {
+                assert!(
+                    (p.0 as i64 - *q as i64).abs() <= 3,
+                    "peak positions differ too much, valley={valley}: live={} full={q}",
+                    p.0
+                );
+            }
+            // The relative threshold keeps a −20 dB weak nucleus
+            let env2 = synthetic_env(
+                &[(0.20, 0.0, 0.05), (0.60, -20.0, 0.05), (1.00, -30.0, 0.05)],
+                1.3,
+            );
+            let (n2, _) = count_nuclei(&env2, 0, env2.len(), 99.0, 25.0, valley, 12, 5);
+            let mut ctr2 = LiveCounter::new(valley, 2.0, 12, 99.0, 25.0, false);
+            feed_env_causal(&mut ctr2, &env2);
+            assert_eq!(ctr2.emitted.len(), n2, "weak nucleus, valley={valley}");
+            // Two peaks close together (0.06 s < the 0.12 s peak distance): the full version's distance suppression keeps the higher one -> the serial counter also gives 1 plus the distant peak
+            let env3 = synthetic_env(
+                &[(0.30, 0.0, 0.02), (0.36, -1.0, 0.02), (0.80, -2.0, 0.05)],
+                1.2,
+            );
+            let (n3, pk3) = count_nuclei(&env3, 0, env3.len(), 99.0, 25.0, valley, 12, 1);
+            let mut ctr3 = LiveCounter::new(valley, 2.0, 12, 99.0, 25.0, false);
+            feed_env_causal(&mut ctr3, &env3);
+            assert_eq!(
+                ctr3.emitted.len(),
+                n3,
+                "closely spaced peaks, valley={valley}"
+            );
+            if n3 == 2 {
+                assert!(
+                    (ctr3.emitted[0].0 as i64 - pk3[0] as i64).abs() <= 3,
+                    "the retained one should be the higher peak @0.30 s"
+                );
+            }
+        }
+    }
+
+    /// Two peaks with a shallow valley (2-6 dB) plus early emission (absorb domain): valley ~2.7 dB, emitting early once the peak distance is exceeded ->
+    /// the following shallow-valley peak is absorbed and the final count matches the full version (valley 6 merges, keeping the higher) = 1 (the peak position
+    /// is the earlier peak; differing from the full version's kept-higher position is the accepted cost of early emission); deep-valley contrast (valley 7 dB) = 2, matching
+    #[test]
+    fn live_counter_shallow_valley_early_emit_absorbs() {
+        // Piecewise-linear envelope builder
+        let piecewise = |pts: &[(f64, f64)]| -> Vec<f64> {
+            let n = 220usize;
+            (0..n)
+                .map(|i| {
+                    let t = i as f64;
+                    for w in pts.windows(2) {
+                        let ((ta, va), (tb, vb)) = ((w[0].0, w[0].1), (w[1].0, w[1].1));
+                        if t >= ta && t <= tb {
+                            return va + (vb - va) * (t - ta) / (tb - ta);
+                        }
+                    }
+                    pts[pts.len() - 1].1
+                })
+                .collect()
+        };
+        // Shallow valley: [(0,−40),(40,0),(65,−4.7),(85,−2),(100,−40),(219,−40)]
+        let env = piecewise(&[
+            (0.0, -40.0),
+            (40.0, 0.0),
+            (65.0, -4.7),
+            (85.0, -2.0),
+            (100.0, -40.0),
+            (219.0, -40.0),
+        ]);
+        let (n_full, _pk) = count_nuclei(&env, 0, env.len(), 99.0, 25.0, 6.0, 12, 5);
+        assert_eq!(
+            n_full, 1,
+            "batch version: valley depth 2.7 < 6 should merge into 1 nucleus"
+        );
+        let mut ctr = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        feed_env_causal(&mut ctr, &env);
+        assert_eq!(
+            ctr.emitted.len(),
+            n_full,
+            "streaming machine: a shallow-valley double peak should be 1 nucleus (early emit + absorb), peaks={:?}",
+            ctr.emitted
+        );
+        assert!(
+            (ctr.emitted[0].0 as i64 - 40).abs() <= 4,
+            "the early-emitted nucleus should take the first peak @~40 (valley confirmation timing); got {:?}",
+            ctr.emitted[0]
+        );
+        // Deep-valley contrast: peak 2 at −12 dB, saddle −22 dB (smoothed depth ~8 dB >= 6) -> both the full version and the serial counter give 2
+        let env2 = piecewise(&[
+            (0.0, -40.0),
+            (40.0, 0.0),
+            (65.0, -22.0),
+            (85.0, -12.0),
+            (100.0, -40.0),
+            (219.0, -40.0),
+        ]);
+        let (n2, pk2) = count_nuclei(&env2, 0, env2.len(), 99.0, 25.0, 6.0, 12, 5);
+        let mut ctr2 = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        feed_env_causal(&mut ctr2, &env2);
+        assert_eq!(n2, 2, "batch version: a deep valley should give 2 nuclei");
+        assert_eq!(
+            ctr2.emitted.len(),
+            2,
+            "streaming machine: deep-valley control should give 2 nuclei"
+        );
+        for (p, q) in ctr2.emitted.iter().zip(pk2.iter()) {
+            assert!(
+                (p.0 as i64 - *q as i64).abs() <= 4,
+                "peak positions differ too much: live={} full={q}",
+                p.0
+            );
+        }
+    }
+
+    #[test]
+    fn live_counter_q_double_pulse_counts_one() {
+        let piecewise = |pts: &[(f64, f64)]| -> Vec<f64> {
+            (0..140usize)
+                .map(|i| {
+                    let t = i as f64;
+                    for w in pts.windows(2) {
+                        let ((ta, va), (tb, vb)) = ((w[0].0, w[0].1), (w[1].0, w[1].1));
+                        if t >= ta && t <= tb {
+                            return va + (vb - va) * (t - ta) / (tb - ta);
+                        }
+                    }
+                    pts[pts.len() - 1].1
+                })
+                .collect()
+        };
+        // Frames: 0..30 silence at −60; a k peak (smoothed −36) around 36; the k->u valley at −46 around 45 (smoothed depth 8.7 dB);
+        // the vowel peak at −14.9 around 58 (smoothed −15.4 around 60); a deep drop to −55 around 82. Matches the trial Q: peak height difference ~20 dB, valleys 6.5-15 dB.
+        let env = piecewise(&[
+            (0.0, -60.0),
+            (30.0, -60.0),
+            (34.0, -33.7),
+            (40.0, -40.5),
+            (45.0, -46.0),
+            (50.0, -40.5),
+            (58.0, -14.9),
+            (64.0, -16.5),
+            (82.0, -55.0),
+            (139.0, -55.0),
+        ]);
+        let mut base = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        feed_env_causal(&mut base, &env);
+        assert_eq!(
+            base.emitted.len(),
+            2,
+            "hold off = pre-fix behavior: Q splits into 2 nuclei, {:?}",
+            base.emitted
+        );
+        // After the fix (production config hold=25 frames, sup=8 dB, hold_max_depth=16 dB): k merges into the vowel, counting 1
+        let mut ctr = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        ctr.hold = Some((25, 8.0, 16.0));
+        feed_env_causal(&mut ctr, &env);
+        assert_eq!(
+            ctr.emitted.len(),
+            1,
+            "Q double pulse should merge into 1 nucleus (vowel), {:?}",
+            ctr.emitted
+        );
+        assert!(
+            (ctr.emitted[0].0 as i64 - 60).abs() <= 4,
+            "the retained nucleus should be the vowel peak @~60; got {:?}",
+            ctr.emitted[0]
+        );
+    }
+
+    #[test]
+    fn live_counter_noise_burst_after_speech_zero_nuclei() {
+        // Noise burst: three bumps on a −60 floor (−46/−48/−52, 0.3 s apart, valley depth >= 8 dB)
+        let env = synthetic_env(
+            &[
+                (0.20, -46.0, 0.10),
+                (0.50, -48.0, 0.10),
+                (0.80, -52.0, 0.10),
+            ],
+            1.1,
+        );
+        let mut base = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        feed_env_causal(&mut base, &env);
+        assert!(
+            base.emitted.len() >= 2,
+            "no session anchor = pre-fix behavior: a noise burst yields a nucleus, {:?}",
+            base.emitted
+        );
+        let mut ctr = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        for _ in 0..350 {
+            ctr.sess_q.push(-55.0);
+        }
+        for i in 0..50 {
+            ctr.sess_q.push(if i % 2 == 0 { -17.0 } else { -40.0 });
+        }
+        feed_env_causal(&mut ctr, &env);
+        assert_eq!(
+            ctr.emitted.len(),
+            0,
+            "with a session anchor a noise burst should yield 0 nuclei, {:?}",
+            ctr.emitted
+        );
+    }
+
+    #[test]
+    fn live_counter_shuo_shuo_shuo_counts_three() {
+        let env = synthetic_env(
+            &[(0.30, 0.0, 0.08), (0.70, -1.0, 0.08), (1.10, -0.5, 0.08)],
+            1.4,
+        );
+        let mut ctr = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        ctr.hold = Some((25, 8.0, 16.0));
+        feed_env_causal(&mut ctr, &env);
+        assert_eq!(
+            ctr.emitted.len(),
+            3,
+            "shuo-shuo-shuo should count 3 nuclei, {:?}",
+            ctr.emitted
+        );
+        for (got, want) in ctr.emitted.iter().zip([30usize, 70, 110]) {
+            assert!(
+                (got.0 as i64 - want as i64).abs() <= 4,
+                "peak positions {got:?} should be ~{want}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_counter_decay_tail_ripples_not_counted() {
+        let piecewise = |pts: &[(f64, f64)]| -> Vec<f64> {
+            (0..320usize)
+                .map(|i| {
+                    let t = i as f64;
+                    for w in pts.windows(2) {
+                        let ((ta, va), (tb, vb)) = ((w[0].0, w[0].1), (w[1].0, w[1].1));
+                        if t >= ta && t <= tb {
+                            return va + (vb - va) * (t - ta) / (tb - ta);
+                        }
+                    }
+                    pts[pts.len() - 1].1
+                })
+                .collect()
+        };
+        // Peak 0 dB@40 decaying to −30@130 (with two 1-2 dB ripple plateaus at −26@80 and −28@105),
+        // a deep drop to −55@145, and a real peak at −10 dB@160
+        let mut env = piecewise(&[
+            (0.0, -40.0),
+            (40.0, 0.0),
+            (80.0, -26.0),
+            (84.0, -27.5),
+            (105.0, -28.0),
+            (109.0, -30.0),
+            (130.0, -30.0),
+            (145.0, -55.0),
+            (160.0, -10.0),
+            (180.0, -55.0),
+            (319.0, -55.0),
+        ]);
+        // Adds a tiny ripple (±0.8 dB, peak distance < 12 frames so it cannot form its own peak but does trigger the shallow-valley path)
+        for i in 45..130 {
+            env[i] += if (i / 7) % 2 == 0 { 0.8 } else { -0.8 };
+        }
+        let (n_full, pk_full) = count_nuclei(&env, 0, env.len(), 99.0, 25.0, 6.0, 12, 5);
+        let mut ctr = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        feed_env_causal(&mut ctr, &env);
+        assert_eq!(
+            n_full, 2,
+            "batch version should give 2 nuclei (main peak + the real peak after the deep valley), peaks={pk_full:?}"
+        );
+        assert_eq!(
+            ctr.emitted.len(),
+            2,
+            "the streaming machine should also give 2 nuclei (trailing ripple not counted), peaks={:?}",
+            ctr.emitted
+        );
+        for (p, q) in ctr.emitted.iter().zip(pk_full.iter()) {
+            assert!(
+                (p.0 as i64 - *q as i64).abs() <= 4,
+                "peak positions differ too much: live={} full={q}",
+                p.0
+            );
+        }
+    }
+
+    #[test]
+    fn rolling_quantile_long_burst_within_half_db_of_full_sort() {
+        // 200 s envelope: one 8 dB short peak every 0.5 s (syllable nuclei) + a −28 dB noise floor + ±1.5 dB slow drift
+        let n = 20000usize;
+        let env: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64;
+                let syll = if i % 50 < 8 { 8.0 } else { 0.0 };
+                -28.0 + syll + 1.5 * (t * 0.7 * std::f64::consts::PI / 180.0).sin()
+            })
+            .collect();
+        let mut h = RollingQuantile::new(LIVE_Q_WINDOW_FRAMES);
+        let mut all: Vec<f64> = Vec::new();
+        let mut max_diff = 0.0f64;
+        // The reference (full sort) is computed every 100 frames -- computing it per frame is exactly the O(n²logn) slow path that was fixed, and the test
+        // would never finish; sampled comparison is enough to verify the ±0.5 dB bound
+        for (k, &x) in env.iter().enumerate() {
+            h.push(x);
+            all.push(x);
+            if k % 100 == 99 {
+                let d = (h.percentile(99.0) - percentile_linear(&all, 99.0)).abs();
+                max_diff = max_diff.max(d);
+            }
+        }
+        assert!(
+            max_diff <= 0.5,
+            "the percentile difference over a long burst should be <= 0.5 dB; got {max_diff:.4}"
+        );
+        // Eviction correctness: feed 4000 ascending frames only, and the window should hold just the most recent 3000 (min = 1001)
+        let mut h2 = RollingQuantile::new(LIVE_Q_WINDOW_FRAMES);
+        for i in 0..4000i64 {
+            h2.push(i as f64);
+        }
+        assert_eq!(h2.total(), 4000);
+        assert_eq!(
+            h2.percentile(0.0),
+            1000.0,
+            "the oldest 1000 frames should be evicted"
+        );
+        assert_eq!(h2.percentile(100.0), 3999.0);
+    }
+
+    /// The same 5-frame centred smoothing as NucleiLive, delayed by 2 frames (causal): smoothed[i] = mean(raw[i-2..=i+2])
+    fn feed_env_causal(ctr: &mut LiveCounter, env: &[f64]) {
+        for i in 0..env.len() {
+            if i + 2 > env.len() - 1 {
+                break;
+            }
+            let s0 = i.saturating_sub(2);
+            // 5-frame centred smoothing: 'same' semantics pad the edges with zeros and the denominator is always 5
+            let x = env[s0..=i + 2].iter().sum::<f64>() / 5.0;
+            ctr.feed(i, x);
+        }
+        ctr.close();
+    }
+}
