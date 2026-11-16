@@ -1,5 +1,6 @@
 //! Engine-level tests: construction, mode dispatch, golden live traces and encoder resolution.
 
+use super::live::PendingNucleus;
 use super::*;
 
 /// The repository's v2 encoder (tests only; release binaries never embed local paths).
@@ -349,9 +350,13 @@ fn live_golden_single_nucleus_exact_accepted() {
         eng.accepted.is_empty(),
         "the identity window tail is not flushed yet"
     );
+    // The queue keeps the peak frame and the burst id; the peak height is dropped at this seam.
     assert_eq!(
         live_ref(&eng).pending_ident,
-        vec![(147usize, -29.0f64, 1u64)]
+        vec![PendingNucleus {
+            peak_frame: 147,
+            burst_seq: 1
+        }]
     );
     assert!(live_ref(&eng).burst.is_some(), "the burst is still open");
 
@@ -415,7 +420,10 @@ fn live_golden_two_nuclei_grouped_into_one_accepted() {
     assert!(eng.accepted.is_empty());
     assert_eq!(
         live_ref(&eng).pending_ident,
-        vec![(144usize, -28.0f64, 1u64)]
+        vec![PendingNucleus {
+            peak_frame: 144,
+            burst_seq: 1
+        }]
     );
     assert!(live_ref(&eng).burst.is_some());
 

@@ -22,7 +22,7 @@ mod test_support;
 mod types;
 
 use align::St8Accum;
-use counter::{LIVE_Q_WINDOW_FRAMES, LiveCounter, RollingQuantile, SosForward};
+use counter::{HoldRule, LIVE_Q_WINDOW_FRAMES, LiveCounter, Nucleus, RollingQuantile, SosForward};
 use front::FrontEnd;
 use hold::HoldState;
 use identity::{
@@ -790,9 +790,9 @@ impl Engine {
                 // Left edge of the curve window for the next unconsumed row g = st8_seen (absolute row)
                 let curve_need = (live.st8_seen + 1).saturating_sub(w);
                 // Left edge of the window for the oldest unjudged nucleus (absolute row; the queue head is oldest, preserving order)
-                let ident_need = live.pending_ident.first().map(|&(pf, _, _)| {
-                    round_half_even((pf as f64 - nuc.p.ident_back_sec - 0.04) / 0.08).max(0)
-                        as usize
+                let ident_need = live.pending_ident.first().map(|p| {
+                    round_half_even((p.peak_frame as f64 - nuc.p.ident_back_sec - 0.04) / 0.08)
+                        .max(0) as usize
                 });
                 let keep_abs = ident_need.unwrap_or(curve_need).min(curve_need);
                 let drop = keep_abs.saturating_sub(nuc.st8.head_base);

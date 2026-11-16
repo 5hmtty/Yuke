@@ -85,6 +85,20 @@ pub(super) fn burst_start_causal(act: &[bool], from: usize, gap: usize) -> usize
     (a + silence).max(0) as usize
 }
 
+/// A nucleus queued for identity.
+///
+/// The counter emits `Nucleus { frame, height }`, but identity is computed from the encoder rows, so
+/// the height is dropped here on purpose: it is a valley-depth input for counting, not something the
+/// identity stage could use. (It used to be carried along as an unused tuple slot, which made the
+/// queue look like it decided something with it.)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PendingNucleus {
+    /// Envelope peak frame in 10 ms units -- the identity window is centred here
+    pub(super) peak_frame: usize,
+    /// Burst sequence number (the grouping id: belongs to the current or the just-closed burst)
+    pub(super) burst_seq: u64,
+}
+
 /// Single-command plateau runs (incremental regions_from_mask + same-command adaptive merge)
 #[derive(Clone, Default)]
 pub(super) struct RunState {
@@ -172,7 +186,8 @@ pub(super) struct LiveNuclei {
     sess_q: RollingQuantile, // Session-level nucleus-count quantile (persists across bursts; moved into the counter on open, back on close)
     consumed_watermark: usize, // Highest frame consumed by a closed burst (the lower bound for a new burst's back-expansion --
     // Guards against activity-frame noise pushing the back-expansion out of bounds and re-consuming an already counted region of the previous burst)
-    pub(super) pending_ident: Vec<(usize, f64, u64)>, // Emitted nuclei awaiting identity (peak frame, hash, burst_seq; judged after the window tail flushes, in order)
+    /// Emitted nuclei awaiting identity, judged in order once their window tail is flushed.
+    pub(super) pending_ident: Vec<PendingNucleus>,
     pub(super) burst_seq: u64, // Opened-burst counter (the grouping id used by pending_ident and stage)
     // Live staging for the grouped path: (burst_seq, judged nuclei of that burst). The list is always a single
     // same-command run (guaranteed by moments a/b in stage_append); once the burst is closed and judged, advance_nuclei_live
@@ -379,7 +394,11 @@ impl LiveNuclei {
         // Session-level quantiles move into the counter with the burst (and back out on close); nucleus peak prominence takes over the configured value
         ctr.sess_q = std::mem::take(&mut self.sess_q);
         if inp.p.hold_frames > 0 {
-            ctr.hold = Some((inp.p.hold_frames, inp.p.sup_db, inp.p.hold_max_depth));
+            ctr.hold = Some(HoldRule {
+                frames: inp.p.hold_frames,
+                sup_db: inp.p.sup_db,
+                max_depth: inp.p.hold_max_depth,
+            });
         }
         let start = a10.max(self.consumed_watermark);
         self.burst_seq = self.burst_seq.wrapping_add(1);
@@ -395,9 +414,9 @@ impl LiveNuclei {
 
     /// Feed every newly available envelope frame through the open burst's counter; returns the nuclei that emitted.
     /// Does not trim `env`, so the caller can recompute `env_base + env.len()` after this for the same value.
-    fn feed_burst_counter(&mut self) -> Vec<(usize, f64)> {
+    fn feed_burst_counter(&mut self) -> Vec<Nucleus> {
         let env_end = self.env_base + self.env.len();
-        let mut new_nuclei: Vec<(usize, f64)> = Vec::new();
+        let mut new_nuclei: Vec<Nucleus> = Vec::new();
         if let Some(bst) = self.burst.as_mut() {
             let lo = bst.a10.max(self.env_base);
             if bst.counted_upto < lo {
@@ -426,7 +445,7 @@ impl LiveNuclei {
         p: &NucleiParams,
         single_durs: &mut Vec<f64>,
         final_flush: bool,
-    ) -> Vec<(usize, f64)> {
+    ) -> Vec<Nucleus> {
         let env_end = self.env_base + self.env.len();
         let any_open = self.runs.iter().any(|r| r.open.is_some());
         let burst_expired = self.burst.as_ref().map_or(false, |b| {
@@ -482,21 +501,25 @@ impl LiveNuclei {
         &mut self,
         inp: &LiveInputs<'_>,
         sink: &mut LiveSink<'_>,
-        mut new_nuclei: Vec<(usize, f64)>,
+        new_nuclei: Vec<Nucleus>,
         final_flush: bool,
     ) {
         if !new_nuclei.is_empty() {
-            // Nuclei are queued with their burst sequence number (the grouping id; they belong to the current or just-closed burst)
+            // Nuclei are queued with their burst sequence number (the grouping id; they belong to the current or just-closed burst).
+            // The peak height is dropped here: identity reads the encoder rows, not the envelope.
             let bseq = self.burst_seq;
             self.pending_ident
-                .extend(new_nuclei.drain(..).map(|(pf, h)| (pf, h, bseq)));
+                .extend(new_nuclei.into_iter().map(|n| PendingNucleus {
+                    peak_frame: n.frame,
+                    burst_seq: bseq,
+                }));
         }
         if !self.pending_ident.is_empty() {
             let rows_flushed = inp.st8.abs_len();
             let hb = inp.st8.head_base;
             let mut ready_until = 0usize;
-            for (k, (pf, _h, _s)) in self.pending_ident.iter().enumerate() {
-                let tau = *pf as f64 * 0.01;
+            for (k, p) in self.pending_ident.iter().enumerate() {
+                let tau = p.peak_frame as f64 * 0.01;
                 let g1 =
                     round_half_even((tau + inp.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
                 if !final_flush && g1 > rows_flushed {
@@ -519,8 +542,9 @@ impl LiveNuclei {
                 .map(|t| t.centroid.len())
                 .unwrap_or(0);
             let diag_ident = diag_ident_on();
-            for (pf, _h, bseq) in self.pending_ident[..ready_until].iter() {
-                let tau = *pf as f64 * 0.01;
+            for p in self.pending_ident[..ready_until].iter() {
+                let (pf, bseq) = (p.peak_frame, p.burst_seq);
+                let tau = pf as f64 * 0.01;
                 let g0 =
                     round_half_even((tau - inp.p.ident_back_sec - 0.04) / 0.08).max(0) as usize;
                 let mut g1 =
@@ -565,9 +589,9 @@ impl LiveNuclei {
                     *sink.rejected = sink.rejected.saturating_add(1);
                     continue;
                 }
-                push_diag_capped(&mut self.diag, (*pf, emit_frame, best.1, best.0));
+                push_diag_capped(&mut self.diag, (pf, emit_frame, best.1, best.0));
                 let nuc_j = NucJudged {
-                    pf: *pf,
+                    pf,
                     cmd: best.1,
                     score: best.0,
                     start: (tau - 0.04) as f32,
@@ -583,7 +607,7 @@ impl LiveNuclei {
                 stage_append(
                     &emit_ctx,
                     &mut self.stage,
-                    *bseq,
+                    bseq,
                     nuc_j,
                     &mut *sink.accepted,
                     inp.p.refr_pf,
@@ -601,7 +625,7 @@ impl LiveNuclei {
             Some((sid, list)) => {
                 !list.is_empty()
                     && self.burst.as_ref().map(|b| b.seq) != Some(*sid)
-                    && !self.pending_ident.iter().any(|(_, _, s)| s == sid)
+                    && !self.pending_ident.iter().any(|p| p.burst_seq == *sid)
             }
             None => false,
         };

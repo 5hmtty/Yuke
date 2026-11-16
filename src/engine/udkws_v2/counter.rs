@@ -91,6 +91,38 @@ impl Default for RollingQuantile {
     }
 }
 
+/// One nucleus: the envelope peak that produced it.
+///
+/// The height is needed here (valley depth is measured against it) but not by the identity stage,
+/// which works from the encoder rows; the queue that hands nuclei over drops it explicitly
+/// (`PendingNucleus` in live.rs), so "the peak height stops mattering at emission" is visible in
+/// the type instead of being an unused tuple slot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Nucleus {
+    pub(super) frame: usize,
+    pub(super) height: f64,
+}
+
+/// A peak that is not confirmed yet: the peak plus the valley snapshot taken when it opened.
+/// The snapshot travels with the candidate because the tail-ripple check compares the peak against
+/// the valley *at open time*, not against the current running minimum.
+#[derive(Debug, Clone, Copy)]
+struct Candidate {
+    peak: Nucleus,
+    /// `v_since_emit` when the candidate opened (dB) -- the valley reference for this peak
+    v_at_open: f64,
+}
+
+/// Stall-release rule: a held nucleus is released after `frames` frames, and is superseded by a
+/// peak at least `sup_db` higher while the valley before it is shallower than `max_depth`.
+/// `frames == 0` means the rule is off (the whole option is None then).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HoldRule {
+    pub(super) frames: usize,
+    pub(super) sup_db: f64,
+    pub(super) max_depth: f64,
+}
+
 pub(super) struct LiveCounter {
     valley_db: f64,
     early_db: f64,
@@ -100,10 +132,10 @@ pub(super) struct LiveCounter {
     diag: bool,
     hist: RollingQuantile, // Rolling high-percentile window over the burst's consumed smoothed frames (capped at 30 s, see RollingQuantile)
     pub(super) sess_q: RollingQuantile, // Session-level rolling high percentile (persists across bursts; the session side of thr = max(burst, session) - rel).
-    pub(super) hold: Option<(usize, f64, f64)>,
-    held: Option<(usize, f64)>, // Confirmed nucleus held for release (shallow valley; superseded by a peak at least sup_db higher)
+    pub(super) hold: Option<HoldRule>,
+    held: Option<Nucleus>, // Confirmed nucleus held for release (shallow valley; superseded by a peak at least sup_db higher)
     hold_until: usize,
-    cand: Option<(usize, f64, f64)>, // (peak frame, peak height, v_at_peak snapshot) -- the snapshot travels with the candidate:
+    cand: Option<Candidate>,
     vmin: f64,
     absorbing: bool,
     baseline: f64, // Absorb-domain baseline = height of the last emitted nucleus
@@ -112,10 +144,10 @@ pub(super) struct LiveCounter {
     absorbing_start: Option<usize>,
     /// Maximum duration of the absorb domain in frames (2; production overrides it from NucleiParams.absorb_max_frames, 0 = off)
     pub(super) absorb_max_frames: usize,
-    last_emit: Option<(usize, f64)>,
+    last_emit: Option<Nucleus>,
     v_since_emit: f64,
     last_x: Option<f64>, // Previous smoothed value (a candidate opens only on a rising edge, suppressing falling-edge phantom peaks)
-    pub(super) emitted: Vec<(usize, f64)>,
+    pub(super) emitted: Vec<Nucleus>,
 }
 
 impl LiveCounter {
@@ -172,12 +204,12 @@ impl LiveCounter {
     /// (already reset once when held), and the valley between the held nucleus and the next one must survive in the next nucleus's valley snapshot.
     /// Resetting on release would erase that inter-nucleus valley and the next nucleus would be dropped as a tail ripple.
     fn release_held(&mut self) {
-        if let Some((pf, h)) = self.held.take() {
+        if let Some(n) = self.held.take() {
             if self.diag {
-                eprintln!("[nlive] release pf={pf} h={h:.1}");
+                eprintln!("[nlive] release pf={} h={:.1}", n.frame, n.height);
             }
-            self.emitted.push((pf, h));
-            self.last_emit = Some((pf, h));
+            self.emitted.push(n);
+            self.last_emit = Some(n);
         }
     }
 
@@ -186,7 +218,7 @@ impl LiveCounter {
         if self.diag {
             eprintln!(
                 "[nlive] supersede-cancel pf={}",
-                self.held.map(|h| h.0).unwrap_or(0)
+                self.held.map_or(0, |n| n.frame)
             );
         }
         self.held = None;
@@ -197,7 +229,8 @@ impl LiveCounter {
     /// Candidate confirmation (shared by the deep-valley, early and close paths): first the valley-snapshot depth check (tail ripples merge back into the previous nucleus),
     /// then per the hold setting: a shallow valley (below hold_max_depth) is held pending supersession, a deep valley is a real boundary and emits immediately.
     /// Returns whether it was confirmed (emitted or held).
-    fn confirm(&mut self, ci: usize, ch: f64, i: usize, cap: f64, conf_depth: f64) -> bool {
+    fn confirm(&mut self, cand: Candidate, i: usize, conf_depth: f64) -> bool {
+        let (ci, ch, cap) = (cand.peak.frame, cand.peak.height, cand.v_at_open);
         if ch - cap < self.valley_db {
             if self.diag {
                 eprintln!("[nlive] tail-ripple drop pf={ci} h={ch:.1} v={cap:.1}");
@@ -206,16 +239,16 @@ impl LiveCounter {
         }
         self.release_held(); // Preserve order: release the older held nucleus first
         match self.hold {
-            Some((hf, _, hmd)) if conf_depth < hmd => {
-                self.held = Some((ci, ch));
-                self.hold_until = i + hf;
-                self.last_emit = Some((ci, ch));
+            Some(hf) if conf_depth < hf.max_depth => {
+                self.held = Some(cand.peak);
+                self.hold_until = i + hf.frames;
+                self.last_emit = Some(cand.peak);
                 self.v_since_emit = f64::INFINITY;
                 if self.diag {
-                    eprintln!("[nlive] hold pf={ci} h={ch:.1} until={}", i + hf);
+                    eprintln!("[nlive] hold pf={ci} h={ch:.1} until={}", i + hf.frames);
                 }
             }
-            _ => self.emit((ci, ch)),
+            _ => self.emit(cand.peak),
         }
         true
     }
@@ -238,21 +271,23 @@ impl LiveCounter {
         if self.held.is_some() && i >= self.hold_until {
             self.release_held();
         }
-        if let Some((_, sup_db, _)) = self.hold {
-            if let Some((_, hh)) = self.held {
-                if x >= hh + sup_db && hh - self.v_since_emit < self.hold_max_depth() {
+        if let Some(rule) = self.hold {
+            if let Some(held) = self.held {
+                if x >= held.height + rule.sup_db
+                    && held.height - self.v_since_emit < rule.max_depth
+                {
                     self.cancel_held();
                 }
             }
         }
         if x < thr {
-            if let Some((ci, ch, cap)) = self.cand {
+            if let Some(cand) = self.cand {
                 self.vmin = self.vmin.min(x);
-                if ch - self.vmin >= self.valley_db {
+                if cand.peak.height - self.vmin >= self.valley_db {
                     self.cand = None;
                     self.absorbing = false;
                     self.absorbing_start = None;
-                    self.confirm(ci, ch, i, cap, ch - self.vmin);
+                    self.confirm(cand, i, cand.peak.height - self.vmin);
                 }
             }
             return;
@@ -273,7 +308,8 @@ impl LiveCounter {
             }
         }
         match self.cand {
-            Some((ci, ch, cap)) => {
+            Some(cand) => {
+                let (ci, ch, cap) = (cand.peak.frame, cand.peak.height, cand.v_at_open);
                 self.vmin = self.vmin.min(x);
                 if ch - self.vmin >= self.valley_db {
                     // Deep-valley confirmation of the previous peak (the pre-emission valley-snapshot check happens inside confirm)
@@ -281,15 +317,15 @@ impl LiveCounter {
                     self.cand = None;
                     self.absorbing = false;
                     self.absorbing_start = None;
-                    if self.confirm(ci, ch, i, cap, conf_depth)
+                    if self.confirm(cand, i, conf_depth)
                         && i.abs_diff(ci) >= self.min_dist
                         && rising
                     {
-                        self.cand = Some((i, x, self.v_since_emit));
+                        self.cand = Some(self.open_candidate(i, x));
                         self.vmin = x;
                     }
                 } else if x > ch {
-                    self.cand = Some((i, x, self.v_since_emit));
+                    self.cand = Some(self.open_candidate(i, x));
                     self.vmin = x;
                 } else if i - ci >= self.min_dist && ch - self.vmin >= self.early_db {
                     // Shallow valley >= 2 dB with the peak distance exceeded -> early confirmation (same depth check), entering the absorb domain
@@ -300,7 +336,7 @@ impl LiveCounter {
                             ch - cap
                         );
                     }
-                    if self.confirm(ci, ch, i, cap, conf_depth) {
+                    if self.confirm(cand, i, conf_depth) {
                         self.absorbing = true;
                         self.absorbing_start = Some(i);
                         self.baseline = ch;
@@ -316,48 +352,58 @@ impl LiveCounter {
                 // that suppresses the phantom "tail" of peaks rejected by the distance rule; past 12 frames on the rising edge it is picked up, so at fast speech rates
                 // the next character's onset is not swallowed by the whole run)
                 let ok = match self.last_emit {
-                    Some((li, _)) => i.abs_diff(li) >= self.min_dist,
+                    Some(n) => i.abs_diff(n.frame) >= self.min_dist,
                     None => true,
                 };
                 if ok && rising {
                     if self.diag {
                         eprintln!("[nlive] cand-open i={i} x={x:.1} thr={thr:.1}");
                     }
-                    self.cand = Some((i, x, self.v_since_emit));
+                    self.cand = Some(self.open_candidate(i, x));
                     self.vmin = x;
                 }
             }
         }
     }
 
-    fn hold_max_depth(&self) -> f64 {
-        self.hold.map(|(_, _, d)| d).unwrap_or(f64::INFINITY)
+    /// A new peak at frame `i`: the valley snapshot is the current running minimum since the last emission.
+    fn open_candidate(&self, i: usize, x: f64) -> Candidate {
+        Candidate {
+            peak: Nucleus {
+                frame: i,
+                height: x,
+            },
+            v_at_open: self.v_since_emit,
+        }
     }
 
-    fn emit(&mut self, p: (usize, f64)) {
+    fn emit(&mut self, n: Nucleus) {
         self.v_since_emit = f64::INFINITY;
         if self.diag {
             eprintln!(
                 "[nlive] emit pf={} h={:.1} (cand={:?} absorbing={})",
-                p.0,
-                p.1,
-                self.cand.map(|c| c.0),
+                n.frame,
+                n.height,
+                self.cand.map(|c| c.peak.frame),
                 self.absorbing
             );
         }
-        self.emitted.push(p);
-        self.last_emit = Some(p);
+        self.emitted.push(n);
+        self.last_emit = Some(n);
     }
 
     /// Burst close / stream end: pending candidates run the depth check before emitting (tail ripples merge back into the previous nucleus; same merge rule as the full version);
     /// a held nucleus has no future frames to be superseded by, so it is emitted too (in order: whichever was held first goes first)
     pub(super) fn close(&mut self) {
-        if let Some((pf, h, cap)) = self.cand.take() {
-            if h - cap >= self.valley_db {
+        if let Some(cand) = self.cand.take() {
+            if cand.peak.height - cand.v_at_open >= self.valley_db {
                 self.release_held();
-                self.emit((pf, h));
+                self.emit(cand.peak);
             } else if self.diag {
-                eprintln!("[nlive] tail-ripple drop-close pf={pf} h={h:.1} v={cap:.1}");
+                eprintln!(
+                    "[nlive] tail-ripple drop-close pf={} h={:.1} v={:.1}",
+                    cand.peak.frame, cand.peak.height, cand.v_at_open
+                );
             }
         }
         self.release_held();
@@ -441,9 +487,9 @@ mod tests {
             );
             for (p, q) in ctr.emitted.iter().zip(pk_full.iter()) {
                 assert!(
-                    (p.0 as i64 - *q as i64).abs() <= 3,
+                    (p.frame as i64 - *q as i64).abs() <= 3,
                     "peak positions differ too much, valley={valley}: live={} full={q}",
-                    p.0
+                    p.frame
                 );
             }
             // The relative threshold keeps a −20 dB weak nucleus
@@ -470,7 +516,7 @@ mod tests {
             );
             if n3 == 2 {
                 assert!(
-                    (ctr3.emitted[0].0 as i64 - pk3[0] as i64).abs() <= 3,
+                    (ctr3.emitted[0].frame as i64 - pk3[0] as i64).abs() <= 3,
                     "the retained one should be the higher peak @0.30 s"
                 );
             }
@@ -521,7 +567,7 @@ mod tests {
             ctr.emitted
         );
         assert!(
-            (ctr.emitted[0].0 as i64 - 40).abs() <= 4,
+            (ctr.emitted[0].frame as i64 - 40).abs() <= 4,
             "the early-emitted nucleus should take the first peak @~40 (valley confirmation timing); got {:?}",
             ctr.emitted[0]
         );
@@ -545,9 +591,9 @@ mod tests {
         );
         for (p, q) in ctr2.emitted.iter().zip(pk2.iter()) {
             assert!(
-                (p.0 as i64 - *q as i64).abs() <= 4,
+                (p.frame as i64 - *q as i64).abs() <= 4,
                 "peak positions differ too much: live={} full={q}",
-                p.0
+                p.frame
             );
         }
     }
@@ -592,7 +638,11 @@ mod tests {
         );
         // After the fix (production config hold=25 frames, sup=8 dB, hold_max_depth=16 dB): k merges into the vowel, counting 1
         let mut ctr = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
-        ctr.hold = Some((25, 8.0, 16.0));
+        ctr.hold = Some(HoldRule {
+            frames: 25,
+            sup_db: 8.0,
+            max_depth: 16.0,
+        });
         feed_env_causal(&mut ctr, &env);
         assert_eq!(
             ctr.emitted.len(),
@@ -601,7 +651,7 @@ mod tests {
             ctr.emitted
         );
         assert!(
-            (ctr.emitted[0].0 as i64 - 60).abs() <= 4,
+            (ctr.emitted[0].frame as i64 - 60).abs() <= 4,
             "the retained nucleus should be the vowel peak @~60; got {:?}",
             ctr.emitted[0]
         );
@@ -648,7 +698,11 @@ mod tests {
             1.4,
         );
         let mut ctr = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
-        ctr.hold = Some((25, 8.0, 16.0));
+        ctr.hold = Some(HoldRule {
+            frames: 25,
+            sup_db: 8.0,
+            max_depth: 16.0,
+        });
         feed_env_causal(&mut ctr, &env);
         assert_eq!(
             ctr.emitted.len(),
@@ -658,7 +712,7 @@ mod tests {
         );
         for (got, want) in ctr.emitted.iter().zip([30usize, 70, 110]) {
             assert!(
-                (got.0 as i64 - want as i64).abs() <= 4,
+                (got.frame as i64 - want as i64).abs() <= 4,
                 "peak positions {got:?} should be ~{want}"
             );
         }
@@ -714,9 +768,9 @@ mod tests {
         );
         for (p, q) in ctr.emitted.iter().zip(pk_full.iter()) {
             assert!(
-                (p.0 as i64 - *q as i64).abs() <= 4,
+                (p.frame as i64 - *q as i64).abs() <= 4,
                 "peak positions differ too much: live={} full={q}",
-                p.0
+                p.frame
             );
         }
     }
