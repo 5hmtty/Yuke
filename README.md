@@ -32,7 +32,7 @@ cargo build --release
 powershell -ExecutionPolicy Bypass -File packaging/package_dist.ps1
 ```
 
-Development conventions, test invocation and packaging details: [AGENTS.md](AGENTS.md).
+Tests must run serially, as they use the audio device and temporary directories: `cargo test --all-targets -- --test-threads=1`.
 
 ## Getting started
 

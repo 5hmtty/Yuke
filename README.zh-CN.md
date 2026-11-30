@@ -32,7 +32,7 @@ cargo build --release
 powershell -ExecutionPolicy Bypass -File packaging/package_dist.ps1
 ```
 
-开发约定、测试命令与打包细节：[AGENTS.md](AGENTS.md)。
+测试须串行（会占用音频设备与临时目录）：`cargo test --all-targets -- --test-threads=1`。
 
 ## 第一次使用
 
