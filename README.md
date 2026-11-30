@@ -2,14 +2,14 @@
 
 # Yuke
 
-An offline voice-command tool for Windows. Say a short word and it sends a keystroke, a key combination, or a macro. Built for people who cannot use a keyboard comfortably, or who need hands-free input.
+An offline voice-command tool for Windows. Say a single syllable and it sends a keystroke, a key combination, or a macro. Built for people who cannot use a keyboard comfortably, or who need hands-free input.
 
 Recognition runs entirely on-device and sends no audio anywhere. Commands, recordings and templates stay local and are stored encrypted.
 
 ## Features
 
 - **Custom recordings** — record a few takes per command and it starts triggering
-- **Single-word triggering** — one syllable is enough, even for words that sound alike; multi-character and multi-syllable commands work too
+- **Single-syllable triggering** — one syllable is enough, and words that sound alike stay apart
 - **Continuous triggering** — keep speaking commands back-to-back without restarting recognition
 - **Key HUD** — optional semi-transparent, click-through overlay showing the held key and the last key
 - **Flexible key behaviour** — tap, hold-to-toggle, or a full macro sequence
