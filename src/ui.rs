@@ -70,7 +70,6 @@ const LABEL_VOICE_TOGGLE: &str = k::UI_LBL_VOICE_TOGGLE;
 /// Home: key toggle (paired with the voice toggle)
 const LABEL_KEY_TOGGLE: &str = k::UI_LBL_KEY_TOGGLE;
 
-
 fn settings_path() -> PathBuf {
     crate::config_path("settings.json")
 }
@@ -93,14 +92,23 @@ enum Tab {
     Settings, // Tab 3: Settings
 }
 
+const IDENT_FWD_LEVELS: [f64; 5] = [0.0, 0.02, 0.04, 0.08, 0.13];
+
+fn snap_ident_fwd(v: f64) -> f64 {
+    IDENT_FWD_LEVELS
+        .iter()
+        .copied()
+        .min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()))
+        .unwrap_or(0.04)
+}
+
 #[derive(Clone)]
-struct Settings {
-    hotkey: String,             // Key toggle hotkey (e.g. "CTRL+F8"; empty = unset)
-    voice_toggle_cmd: String,   // Voice toggle command id: saying that pronunciation flips the global switch; empty = disabled
-    input_mode: u8,             // Key injection mode (keys::MODE_*)
-    target_window: String,      // Game window title keyword (empty = unspecified)
-    device: String,             // Microphone name (empty = system auto-select)
-    record_enabled: bool,       // Save recordings (session audio.wav)
+struct Settings {    hotkey: String,             // Key toggle hotkey (e.g. "CTRL+F8"; empty = unset)
+    voice_toggle_cmd: String, // Voice toggle command id: saying that pronunciation flips the global switch; empty = disabled
+    input_mode: u8,           // Key injection mode (keys::MODE_*)
+    target_window: String,    // Game window title keyword (empty = unspecified)
+    device: String,           // Microphone name (empty = system auto-select)
+    record_enabled: bool,     // Save recordings (session audio.wav)
     auto_start_recognize: bool, // Start recognition automatically at launch (off by default)
     v2_min_conf: f64,
     refr_s: f64, // Repeat guard (emission-level refractory, seconds; default 0.15; 0 = off)
@@ -108,7 +116,8 @@ struct Settings {
     act_gate_auto: bool,
     frame_mean_norm: bool,
     aec_mode: u8,
-    /// Response speed: identity-window right lookahead (seconds). 0 = purely causal and fastest, 0.13 = most accurate; applies after a restart.
+    /// Response speed: identity-window right lookahead (seconds). One of
+    /// 0 / 0.02 / 0.04 / 0.08 / 0.13; applies after a restart.
     ident_fwd_sec: f64,
     /// Noise-robust model: uses encoder-v2-noise-*.onnx; switching requires a restart and rebuilding every template.
     noise_model: bool,
@@ -118,6 +127,13 @@ struct Settings {
     // default) 1 = hold to pause (hold pauses, release resumes) 2 = hold to input (hold enables, release pauses)
     update_check_enabled: bool,
     language: String, // UI language ID (lang/<ID>.txt; CN by default; hot-switched from the settings dropdown)
+    /// Key-state HUD (semi-transparent click-through keycaps).
+    hud_enabled: bool,
+    /// HUD edit mode: drag to move, corners/edges to resize. Runtime-only (never restored as true).
+    hud_edit: bool,
+    hud_opacity: f64,
+    /// Last HUD rectangle in logical points: [x, y, w, h].
+    hud_rect: Option<[f64; 4]>,
 }
 
 impl Default for Settings {
@@ -136,13 +152,17 @@ impl Default for Settings {
             act_gate_auto: true,
             frame_mean_norm: true,
             aec_mode: 0,
-            ident_fwd_sec: 0.13,
+            ident_fwd_sec: 0.04,
             noise_model: false,
             vad_gate: false,
             sv_gate: false,
             hotkey_mode: 0,
             update_check_enabled: true,
             language: crate::lang::DEFAULT_LANG.to_string(),
+            hud_enabled: false,
+            hud_edit: false,
+            hud_opacity: 0.72,
+            hud_rect: None,
         }
     }
 }
@@ -177,6 +197,9 @@ fn load_settings() -> (Settings, serde_json::Value) {
 fn settings_from_raw(raw: &serde_json::Value) -> Settings {
     let d = Settings::default();
     let g = |k: &str| raw.get(k);
+    let ident_fwd_discrete = g("ident_fwd_discrete")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     Settings {
         hotkey: g("hotkey")
             .and_then(|x| x.as_str())
@@ -204,9 +227,7 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
         v2_min_conf: g("v2_min_conf")
             .and_then(|x| x.as_f64())
             .unwrap_or(d.v2_min_conf),
-        refr_s: g("refr_s")
-            .and_then(|x| x.as_f64())
-            .unwrap_or(d.refr_s),
+        refr_s: g("refr_s").and_then(|x| x.as_f64()).unwrap_or(d.refr_s),
         act_gate_db: g("act_gate_db")
             .and_then(|x| x.as_f64())
             .unwrap_or(d.act_gate_db),
@@ -229,8 +250,16 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
         sv_gate: g("sv_gate").and_then(|x| x.as_bool()).unwrap_or(false),
         ident_fwd_sec: g("ident_fwd_sec")
             .and_then(|x| x.as_f64())
-            .filter(|v| (0.0..=0.13).contains(v))
-            .unwrap_or(0.13),
+            .map(|v| {
+                // One-time migration: the old default was 0.13; move it to the
+                // new default only for files written before the discrete scale.
+                if !ident_fwd_discrete && (v - 0.13).abs() < 1e-9 {
+                    0.04
+                } else {
+                    snap_ident_fwd(v)
+                }
+            })
+            .unwrap_or(0.04),
         noise_model: g("noise_model").and_then(|x| x.as_bool()).unwrap_or(false),
         hotkey_mode: g("hotkey_mode")
             .and_then(|x| x.as_u64())
@@ -240,6 +269,19 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
         update_check_enabled: g("update_check_enabled")
             .and_then(|x| x.as_bool())
             .unwrap_or(true),
+        hud_enabled: g("hud_enabled").and_then(|x| x.as_bool()).unwrap_or(false),
+        hud_edit: false,
+        hud_opacity: g("hud_opacity")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.72)
+            .clamp(0.3, 0.9),
+        hud_rect: g("hud_rect").and_then(|x| x.as_array()).and_then(|a| {
+            if a.len() != 4 {
+                return None;
+            }
+            let v: Vec<f64> = a.iter().filter_map(|x| x.as_f64()).collect();
+            (v.len() == 4 && v[2] > 0.0 && v[3] > 0.0).then_some([v[0], v[1], v[2], v[3]])
+        }),
         language: g("language")
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
@@ -433,6 +475,7 @@ fn mode_label(mode: &str) -> String {
     match mode {
         "toggle" => t(k::UI_OPT_TOGGLE_PRESS),
         "macro" => t(k::UI_OPT_MACRO),
+        "hold" => t(k::UI_OPT_HOLD_ROUTE),
         _ => t(k::UI_OPT_TAP),
     }
 }
@@ -600,6 +643,8 @@ pub struct ViqApp {
     /// Mutex panel: checked rows pinned on top (on by default). Turning it off sorts purely by the sort key, which helps when hunting for a command.
     mutex_pin_checked: bool,
     key_edit_bufs: std::collections::BTreeMap<String, String>, // Inline key edit buffers in the command list (cmd -> value being typed)
+    tap_hold_buf: String, // Tap-mode key-down duration buffer for the edit popup
+    tap_hold_for: Option<String>, // Command that owns tap_hold_buf
     macro_import_open: bool,
     macro_import_buf: String,
     macro_import_errs: Vec<(usize, crate::config::MacroLineErr)>,
@@ -614,7 +659,7 @@ pub struct ViqApp {
     armed_delete: Option<(ArmedDelete, std::time::Instant)>,
     /// Commands covered by v2 pronunciation templates (cache of the embed_proto_v2.json keys; data source for the status badge)
     proto_cover: std::collections::BTreeSet<String>,
-    /// "Multi-pronunciation" template-derived state (exp_nuclei >= 2 -> checked automatically)
+    /// "Multi-nucleus" template-derived state (exp_nuclei >= 2 -> checked automatically)
     cmd_multi_auto: std::collections::HashMap<String, bool>,
 
     // Mic monitor for extra takes (16 kHz mono; dropping it stops capture)
@@ -622,10 +667,10 @@ pub struct ViqApp {
     rec_start_len: usize,
     rec_start_at: Option<std::time::Instant>,
 
-    pron_new: bool,       // The edit dialog is in create mode (pron_open is None and the command is not yet persisted)
+    pron_new: bool, // The edit dialog is in create mode (pron_open is None and the command is not yet persisted)
     pron_new_focus: bool, // In create mode, request focus for the name field on the first frame only
     group_switch_armed: Option<String>, // Armed target for the double-click confirmation while the group state is dirty
-    about_open: bool,     // About dialog flag (runtime only, never persisted)
+    about_open: bool,                   // About dialog flag (runtime only, never persisted)
     add_phrase: String,
 
     // Groups (`<exe dir>/config/groups.json`: {"active","groups"})
@@ -652,8 +697,11 @@ pub struct ViqApp {
     update_check_rx: std::sync::mpsc::Receiver<anyhow::Result<Option<String>>>,
     latest_update: Option<String>,
     update_check_inflight: bool, // A manual update check is in flight (button greyed out against double clicks)
-    auto_update_launched: bool,  // The startup automatic check has been triggered (once per process)
+    auto_update_launched: bool, // The startup automatic check has been triggered (once per process)
     auto_update_at: Option<std::time::Instant>, // Fires the startup automatic check after a few seconds
+    /// HUD window thread (None = disabled or failed to start).
+    #[cfg_attr(test, allow(dead_code))]
+    hud: Option<crate::hud::HudHandle>,
 }
 
 impl ViqApp {
@@ -759,6 +807,8 @@ impl ViqApp {
             rec_sort: None,
             mutex_pin_checked: true,
             key_edit_bufs: std::collections::BTreeMap::new(),
+            tap_hold_buf: String::new(),
+            tap_hold_for: None,
             macro_import_open: false,
             macro_import_buf: String::new(),
             macro_import_errs: Vec::new(),
@@ -798,6 +848,7 @@ impl ViqApp {
             update_check_inflight: false,
             auto_update_launched: false,
             auto_update_at: None,
+            hud: None,
         };
         app.log_file = {
             let logs = crate::user_data_dir().join("logs");
@@ -847,6 +898,7 @@ impl ViqApp {
         app.window_list = crate::keys::list_window_titles();
         app.last_target_window = app.settings.target_window.clone();
         app.apply_hotkey();
+        app.sync_hud();
         app
     }
 
@@ -863,6 +915,7 @@ impl ViqApp {
     /// Drop the inline key-edit buffer after a config reload: an external key change should be reflected rather than shown stale
     fn reset_key_edit_bufs(&mut self) {
         self.key_edit_bufs.clear();
+        self.tap_hold_for = None;
     }
 
     /// Refresh command -> recording count (the command_recordings index)
@@ -936,6 +989,7 @@ impl ViqApp {
             }
         }
         self.pron_open = None;
+        self.tap_hold_for = None;
         // Clear the new-command marker and the name buffer together, leaving no residue
         self.pron_new = false;
         self.pron_new_focus = false;
@@ -1010,6 +1064,7 @@ impl ViqApp {
         let (count, last) = {
             let mut p = c.proc.lock().unwrap_or_else(|e| e.into_inner());
             p.release_all_toggles();
+            p.release_all_holds();
             p.cancel_all_macros();
             (p.keypress_count(), p.last_command())
         };
@@ -1510,6 +1565,7 @@ impl ViqApp {
                 let (count, last) = {
                     let mut p = c.proc.lock().unwrap_or_else(|e| e.into_inner());
                     p.release_all_toggles();
+                    p.release_all_holds();
                     p.cancel_all_macros();
                     (p.keypress_count(), p.last_command())
                 };
@@ -1717,7 +1773,9 @@ impl ViqApp {
         if self.rec_mic.is_some() && self.pron_open.as_deref() == Some(name) {
             self.rec_mic = None;
             self.rec_start_at = None;
-            self.log(&format!("deleted pronunciation {name}: the extra take was cancelled"));
+            self.log(&format!(
+                "deleted pronunciation {name}: the extra take was cancelled"
+            ));
         }
         if let Some(c) = &self.ctx {
             let mut p = c.proc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1730,6 +1788,7 @@ impl ViqApp {
         drop_mutex_refs(&mut self.cfg, name);
         if self.pron_open.as_deref() == Some(name) {
             self.pron_open = None;
+            self.tap_hold_for = None;
             self.rec_list.clear();
         }
         // If the standalone macro editor is editing the deleted command, close it too (draw_macro_editor also self-guards
@@ -1749,7 +1808,11 @@ impl ViqApp {
         }
         if let Err(e) = crate::recordings::remove_cmd_all(&self.model_dir, name) {
             self.status = crate::tfmt!(k::MSG_CMD_DELETED_REC_FAILED, name, e);
-            self.log(&crate::tfmt!("failed to delete the recording of pronunciation {name}: {e}", name, e));
+            self.log(&crate::tfmt!(
+                "failed to delete the recording of pronunciation {name}: {e}",
+                name,
+                e
+            ));
         }
         if let Err(e) = crate::udkws_v2::remove_embed_proto_entry(&self.model_dir, name) {
             eprintln!("[ui] failed to remove the template entry of pronunciation {name}: {e}");
@@ -2122,6 +2185,62 @@ impl ViqApp {
         }
     }
 
+    #[cfg_attr(test, allow(dead_code))]
+    fn hud_rect(&self) -> Option<crate::hud::HudRect> {
+        self.settings.hud_rect.map(|r| crate::hud::HudRect {
+            x: r[0] as f32,
+            y: r[1] as f32,
+            w: r[2] as f32,
+            h: r[3] as f32,
+        })
+    }
+
+    /// Start/stop the HUD thread and push live settings into a running one.
+    fn sync_hud(&mut self) {
+        // Unit tests construct many ViqApp instances; do not create real overlay
+        // windows (or message loops) in that environment.
+        #[cfg(test)]
+        {
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            if self.settings.hud_enabled {
+                if self.hud.is_none() {
+                    let cfg = crate::hud::HudConfig {
+                        opacity: self.settings.hud_opacity as f32,
+                        rect: self.hud_rect(),
+                    };
+                    match crate::hud::start(cfg) {
+                        Ok(h) => self.hud = Some(h),
+                        Err(e) => {
+                            self.settings.hud_enabled = false;
+                            self.settings.hud_edit = false;
+                            self.status = format!("HUD failed to start: {e:#}");
+                            eprintln!("[hud] start failed: {e:#}");
+                        }
+                    }
+                } else {
+                    crate::hud::set_opacity(self.settings.hud_opacity as f32);
+                    crate::hud::set_edit_mode(self.settings.hud_edit);
+                }
+            } else {
+                // Dropping the handle posts WM_CLOSE and joins the HUD thread.
+                if self.settings.hud_edit {
+                    self.remember_hud_rect();
+                }
+                self.hud = None;
+                self.settings.hud_edit = false;
+            }
+        }
+    }
+
+    fn remember_hud_rect(&mut self) {
+        if let Some(r) = crate::hud::current_rect() {
+            self.settings.hud_rect = Some([r.x as f64, r.y as f64, r.w as f64, r.h as f64]);
+        }
+    }
+
     fn persist_settings(&mut self) {
         let v = &mut self.settings_raw;
         if !v.is_object() {
@@ -2154,13 +2273,25 @@ impl ViqApp {
         o.insert("vad_gate".into(), serde_json::json!(s.vad_gate));
         o.insert("sv_gate".into(), serde_json::json!(s.sv_gate));
         o.insert("ident_fwd_sec".into(), serde_json::json!(s.ident_fwd_sec));
+        o.insert("ident_fwd_discrete".into(), serde_json::json!(true));
         o.insert("hotkey_mode".into(), serde_json::json!(s.hotkey_mode));
         o.insert(
             "update_check_enabled".into(),
             serde_json::json!(s.update_check_enabled),
         );
         o.insert("language".into(), serde_json::json!(s.language));
+        o.insert("hud_enabled".into(), serde_json::json!(s.hud_enabled));
+        o.insert("hud_opacity".into(), serde_json::json!(s.hud_opacity));
+        o.insert(
+            "hud_rect".into(),
+            match s.hud_rect {
+                Some(r) => serde_json::json!(r),
+                None => serde_json::Value::Null,
+            },
+        );
         o.remove("listen_passcode_when_off");
+        o.remove("hold_enabled");
+        o.remove("hold_suppress_others");
         o.remove("ident_fast");
         if let Err(e) = serde_json::to_string_pretty(v)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
@@ -2310,6 +2441,7 @@ impl eframe::App for ViqApp {
             let (count, last) = {
                 let mut p = c.proc.lock().unwrap_or_else(|e| e.into_inner());
                 p.release_all_toggles();
+                p.release_all_holds();
                 p.cancel_all_macros();
                 (p.keypress_count(), p.last_command())
             };
@@ -2318,6 +2450,11 @@ impl eframe::App for ViqApp {
         // Exiting mid-hot-apply: save the held-back session recording
         if let Some((r, count, last)) = self.pending_rec.take() {
             r.save(count, &last);
+        }
+        if self.settings.hud_edit {
+            self.remember_hud_rect();
+            self.settings.hud_edit = false;
+            self.persist_settings();
         }
         self.persist_window_geometry();
     }
@@ -2544,7 +2681,10 @@ fn backup_corrupt_json(path: &std::path::Path, text: &str) {
             path.display(),
             bak.display()
         ),
-        Err(e) => eprintln!("warning: failed to parse {} and the backup failed too ({e})", path.display()),
+        Err(e) => eprintln!(
+            "warning: failed to parse {} and the backup failed too ({e})",
+            path.display()
+        ),
     }
 }
 
@@ -2811,7 +2951,9 @@ pub fn run(model_dir: &str, warnings: &[String]) {
         None => ([def.0, def.1], None),
     };
     if saved.is_some() && pos.is_none() {
-        app.log("window position and size reset (the saved record was off-screen or the scale changed)");
+        app.log(
+            "window position and size reset (the saved record was off-screen or the scale changed)",
+        );
     }
     app.win_geom_saved_ppp = saved.map(|g| g.ppp);
     let title = window_title();
@@ -2864,17 +3006,27 @@ mod tests {
         app.model_dir = dir.to_string_lossy().to_string();
 
         let fp1 = app.engine_input_fingerprint();
-        assert_eq!(fp1, app.engine_input_fingerprint(), "the fingerprint must be stable while inputs are unchanged");
+        assert_eq!(
+            fp1,
+            app.engine_input_fingerprint(),
+            "the fingerprint must be stable while inputs are unchanged"
+        );
 
         // New recordings change nucleus-cache hits and the voiceprint centroid -> the fingerprint changes
         std::fs::write(dir.join("command_recordings").join("a.wav"), b"x").unwrap();
         let fp2 = app.engine_input_fingerprint();
-        assert_ne!(fp1, fp2, "adding or removing recordings must change the fingerprint");
+        assert_ne!(
+            fp1, fp2,
+            "adding or removing recordings must change the fingerprint"
+        );
 
         // A command-config change -> the fingerprint changes (the length differs, dodging equal mtimes at second granularity)
         std::fs::write(dir.join("commands.json"), "{\"commands\":{\"a\":{}}}").unwrap();
         let fp3 = app.engine_input_fingerprint();
-        assert_ne!(fp2, fp3, "a command-config change must change the fingerprint");
+        assert_ne!(
+            fp2, fp3,
+            "a command-config change must change the fingerprint"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2906,13 +3058,20 @@ mod tests {
         let p = std::path::Path::new(dir).join("commands.json");
         std::fs::write(&p, "{ is not valid json").unwrap();
         let (v, path) = load_cfg(dir);
-        assert_eq!(v, serde_json::json!({}), "a corrupt file must degrade to an empty configuration");
+        assert_eq!(
+            v,
+            serde_json::json!({}),
+            "a corrupt file must degrade to an empty configuration"
+        );
         assert!(path.ends_with("commands.json"));
         let has_bak = std::fs::read_dir(dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().contains(".bak."));
-        assert!(has_bak, "the corrupt file must be backed up before degrading");
+        assert!(
+            has_bak,
+            "the corrupt file must be backed up before degrading"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -2954,8 +3113,14 @@ mod tests {
         app.reset_key_edit_bufs();
         app.delete_command("__probe_a__");
         let cmds = app.cfg.get("commands").unwrap();
-        assert!(cmds.get("__probe_a__").is_none(), "the command must be removed after confirmation");
-        assert!(cmds.get("__probe_b__").is_some(), "other commands must be kept");
+        assert!(
+            cmds.get("__probe_a__").is_none(),
+            "the command must be removed after confirmation"
+        );
+        assert!(
+            cmds.get("__probe_b__").is_some(),
+            "other commands must be kept"
+        );
         let disk = std::fs::read_to_string("PROBE_TEST_DIR_APP/commands.json").unwrap();
         assert!(
             disk.contains("__probe_b__") && !disk.contains("__probe_a__"),
@@ -3082,12 +3247,18 @@ mod tests {
 
         // 2) Clicking "+ New pronunciation": the command is persisted immediately and the edit dialog opens in create mode
         app.start_new_command();
-        let id1 = app.pron_open.clone().expect("the edit dialog opens after adding");
+        let id1 = app
+            .pron_open
+            .clone()
+            .expect("the edit dialog opens after adding");
         assert!(
             app.pron_new && app.pron_new_focus,
             "must be in create mode (the first row draws a name field)"
         );
-        assert_ne!(id1, "__probe_a__", "the new id must not clash with existing commands");
+        assert_ne!(
+            id1, "__probe_a__",
+            "the new id must not clash with existing commands"
+        );
         let c1 = app.cfg.get("commands").unwrap().get(&id1).unwrap().clone();
         assert_eq!(
             c1.get("phrase").and_then(|v| v.as_str()),
@@ -3106,7 +3277,10 @@ mod tests {
         );
         assert_eq!(c1.get("mode").and_then(|v| v.as_str()), Some("tap"));
         let disk = std::fs::read_to_string("PROBE_TEST_DIR_ADD/commands.json").unwrap();
-        assert!(disk.contains(&id1), "clicking add must persist atomically right away");
+        assert!(
+            disk.contains(&id1),
+            "clicking add must persist atomically right away"
+        );
 
         // 3) Closing with nothing entered -> the empty command is deleted (add followed by an immediate close leaves no junk)
         let n_before = app.cfg["commands"].as_object().unwrap().len();
@@ -3166,14 +3340,19 @@ mod tests {
         app.hotkey_manager = None;
         // 1) Success while the engine is stopped -> show the completion message immediately (noting it applies on the next start)
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(Ok("pronunciation templates updated (__probe__, 2 recordings)".into()))
-            .unwrap();
+        tx.send(Ok(
+            "pronunciation templates updated (__probe__, 2 recordings)".into(),
+        ))
+        .unwrap();
         app.proto_job = Some(ProtoJob {
             kind: ProtoKind::Single("__probe__".into()),
             rx,
         });
         app.poll_proto_job();
-        assert!(app.proto_job.is_none(), "the job must be cleared once finished");
+        assert!(
+            app.proto_job.is_none(),
+            "the job must be cleared once finished"
+        );
         assert!(
             app.status.contains("pronunciation templates updated"),
             "status={}",
@@ -3198,7 +3377,11 @@ mod tests {
             "status={}",
             app.status
         );
-        assert!(app.status.contains("encoding failed"), "status={}", app.status);
+        assert!(
+            app.status.contains("encoding failed"),
+            "status={}",
+            app.status
+        );
         // 3) An idle task (None) must not change any state
         let keep = app.status.clone();
         app.poll_proto_job();
@@ -3223,7 +3406,11 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1200));
         let samples = mic.snapshot(start_len);
         drop(mic);
-        assert!(samples.len() >= 1600, "recording too short: {} samples", samples.len());
+        assert!(
+            samples.len() >= 1600,
+            "recording too short: {} samples",
+            samples.len()
+        );
 
         let model_dir = "PROBE_TEST_DIR";
         let rec_dir = crate::recordings::record_dir(model_dir);
@@ -3250,7 +3437,11 @@ mod tests {
         .expect("append failed");
 
         let listed = crate::recordings::list_cmd(model_dir, "__probe__");
-        assert_eq!(listed.len(), 1, "the index must contain the probe recording");
+        assert_eq!(
+            listed.len(),
+            1,
+            "the index must contain the probe recording"
+        );
         assert!(path.exists(), "the wav must be on disk");
 
         // Delete path (same as the secondary page's delete button)
@@ -3312,10 +3503,16 @@ mod tests {
             .and_then(|v| v.as_object())
             .unwrap()
             .len();
-        assert_eq!(ui_total_before, 3, "the UI must see all three commands from the authoritative file");
+        assert_eq!(
+            ui_total_before, 3,
+            "the UI must see all three commands from the authoritative file"
+        );
 
         app.start_new_command();
-        let id = app.pron_open.clone().expect("the edit dialog opens after adding");
+        let id = app
+            .pron_open
+            .clone()
+            .expect("the edit dialog opens after adding");
         assert_eq!(id, "cmd2", "id generation skips the taken cmd1");
         app.set_cmd_field(&id, "phrase", serde_json::Value::String("闪现".into()));
         app.persist_cfg();
@@ -3344,13 +3541,35 @@ mod tests {
             before + 1,
             "the engine must see one more command after the reload ({before} -> {after})"
         );
-        assert!(app.cfg_path.exists(), "the authoritative file must exist (no fallback to config/)");
+        assert!(
+            app.cfg_path.exists(),
+            "the authoritative file must exist (no fallback to config/)"
+        );
 
         let _ = std::fs::remove_dir_all(&model);
         println!(
             "path unification closed loop OK: UI added {id} -> {} | engine count {before} -> {after}",
             auth.display()
         );
+    }
+
+    /// Response speed is a discrete scale; old continuous values snap to the nearest level.
+    #[test]
+    fn responsiveness_snaps_to_discrete_levels() {
+        for v in IDENT_FWD_LEVELS {
+            assert!((snap_ident_fwd(v) - v).abs() < 1e-9);
+        }
+        assert!((snap_ident_fwd(0.1) - 0.08).abs() < 1e-9);
+        assert!((snap_ident_fwd(0.16) - 0.13).abs() < 1e-9);
+        assert!((snap_ident_fwd(-1.0) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn responsiveness_migrates_old_default_once() {
+        let legacy = serde_json::json!({"ident_fwd_sec": 0.13});
+        assert!((settings_from_raw(&legacy).ident_fwd_sec - 0.04).abs() < 1e-9);
+        let marked = serde_json::json!({"ident_fwd_sec": 0.13, "ident_fwd_discrete": true});
+        assert!((settings_from_raw(&marked).ident_fwd_sec - 0.13).abs() < 1e-9);
     }
 
     /// Settings persistence: unknown keys are preserved verbatim, known keys are written back normally.
@@ -3432,20 +3651,40 @@ mod tests {
         // on -> off
         app.settings.frame_mean_norm = true;
         app.exec_confirm(Confirm::BoostRecognition { enable: false });
-        assert!(!app.settings.frame_mean_norm, "the off direction must persist");
-        assert!(app.proto_job.is_none(), "the off direction must not regenerate in place");
+        assert!(
+            !app.settings.frame_mean_norm,
+            "the off direction must persist"
+        );
+        assert!(
+            app.proto_job.is_none(),
+            "the off direction must not regenerate in place"
+        );
         assert_eq!(
             app.status,
             t(k::MSG_BOOST_SWITCH_SAVED),
             "both directions show the same message"
         );
-        assert_eq!(load_settings().0.frame_mean_norm, false, "off must be persisted");
+        assert_eq!(
+            load_settings().0.frame_mean_norm,
+            false,
+            "off must be persisted"
+        );
 
         // off -> on: likewise no regeneration
         app.exec_confirm(Confirm::BoostRecognition { enable: true });
-        assert!(app.settings.frame_mean_norm, "the on direction must persist");
-        assert!(app.proto_job.is_none(), "the on direction must likewise not regenerate in place");
-        assert_eq!(load_settings().0.frame_mean_norm, true, "on must be persisted");
+        assert!(
+            app.settings.frame_mean_norm,
+            "the on direction must persist"
+        );
+        assert!(
+            app.proto_job.is_none(),
+            "the on direction must likewise not regenerate in place"
+        );
+        assert_eq!(
+            load_settings().0.frame_mean_norm,
+            true,
+            "on must be persisted"
+        );
 
         let _ = std::fs::remove_file(crate::config_path("settings.json"));
         let _ = std::fs::remove_dir_all("PROBE_TEST_DIR_BOOST");
@@ -3459,16 +3698,27 @@ mod tests {
         app.stop_hotkey_thread();
         app.hotkey_manager = None;
         app.settings.frame_mean_norm = !crate::engine::udkws_v2::frame_mean_norm();
-        assert!(app.template_params_pending_restart(), "this must count as a pending-restart state");
+        assert!(
+            app.template_params_pending_restart(),
+            "this must count as a pending-restart state"
+        );
 
         app.status.clear();
         app.start_proto_full();
-        assert_eq!(app.status, t(k::MSG_REGEN_NEED_RESTART), "the regenerate-all entry must be blocked");
+        assert_eq!(
+            app.status,
+            t(k::MSG_REGEN_NEED_RESTART),
+            "the regenerate-all entry must be blocked"
+        );
         assert!(app.proto_job.is_none(), "no job may start while blocked");
 
         app.status.clear();
         app.start_proto_single("cmd_probe");
-        assert_eq!(app.status, t(k::MSG_REGEN_NEED_RESTART), "the single-entry must be blocked");
+        assert_eq!(
+            app.status,
+            t(k::MSG_REGEN_NEED_RESTART),
+            "the single-entry must be blocked"
+        );
         assert!(app.proto_job.is_none(), "no job may start while blocked");
 
         let _ = std::fs::remove_dir_all("PROBE_TEST_DIR_FEGUARD");
@@ -3535,7 +3785,9 @@ mod tests {
     fn mute_passcode_key_clears_only_passcode() {
         let cmd = |k: &str| crate::config::Command {
             key: k.to_string(),
-            mode: "tap".to_string(),
+            mode: crate::config::CommandMode::Tap,
+            hold_repeat_ms: 0,
+            tap_hold_ms: 30,
         };
         let mut commands = std::collections::HashMap::from([
             ("pass".to_string(), cmd("E")),
@@ -3547,8 +3799,14 @@ mod tests {
         // Clearing the passcode: only `pass` changes and `other` is untouched; a nonexistent id is a no-op
         mute_passcode_key(&mut commands, "pass");
         mute_passcode_key(&mut commands, "gone");
-        assert_eq!(commands["pass"].key, "", "the passcode key must be empty (a hit presses nothing)");
-        assert_eq!(commands["other"].key, "Q", "non-passcode command keys must not be cleared");
+        assert_eq!(
+            commands["pass"].key, "",
+            "the passcode key must be empty (a hit presses nothing)"
+        );
+        assert_eq!(
+            commands["other"].key, "Q",
+            "non-passcode command keys must not be cleared"
+        );
     }
 
     fn probe_listen_config() -> crate::config::CommandConfig {
@@ -3594,7 +3852,10 @@ mod tests {
         let on = || flag.load(std::sync::atomic::Ordering::Relaxed);
         proc.emit_v2_triggers(vec![trig(1.0, "pass")]);
         assert_eq!(proc.keypress_count(), 1);
-        assert!(proc.key_events.is_empty(), "the passcode key is empty: no keypress, no recorded events");
+        assert!(
+            proc.key_events.is_empty(),
+            "the passcode key is empty: no keypress, no recorded events"
+        );
         app.voice_toggle_dispatch(proc.keypress_count(), &proc.last_command());
         assert!(!on(), "saying the passcode while on should turn it off");
         proc.set_enabled(false); // the same key-release path the update-frame check uses
@@ -3602,30 +3863,57 @@ mod tests {
         // Phase 2: with the switch off, say the passcode (the core of listening: a configured passcode listens automatically) -> gate only advances
         // the count and presses nothing, and dispatch flips it back on
         proc.emit_v2_triggers(vec![trig(2.0, "pass")]);
-        assert_eq!(proc.keypress_count(), 2, "a passcode hit in listening state must advance the counter");
+        assert_eq!(
+            proc.keypress_count(),
+            2,
+            "a passcode hit in listening state must advance the counter"
+        );
         assert!(
             proc.key_events.is_empty(),
             "a listening-state hit produces zero key output (mute semantics)"
         );
         app.voice_toggle_dispatch(proc.keypress_count(), &proc.last_command());
-        assert!(on(), "saying the passcode while off turns it back on (listening semantics)");
+        assert!(
+            on(),
+            "saying the passcode while off turns it back on (listening semantics)"
+        );
         // saying the passcode while off turns it back on (listening semantics)
         // -> gate swallows everything (count unchanged) -> dispatch sees no new trigger and the switch stays off
         proc.emit_v2_triggers(vec![trig(3.0, "pass")]);
         app.voice_toggle_dispatch(proc.keypress_count(), &proc.last_command());
-        assert!(!on(), "saying the passcode while on turns it off again (round trip)");
+        assert!(
+            !on(),
+            "saying the passcode while on turns it off again (round trip)"
+        );
         proc.emit_v2_triggers(vec![trig(4.0, "other")]);
-        assert_eq!(proc.keypress_count(), 3, "a non-passcode hit must not advance the count");
-        assert!(proc.key_events.is_empty(), "a non-passcode hit produces no key output");
+        assert_eq!(
+            proc.keypress_count(),
+            3,
+            "a non-passcode hit must not advance the count"
+        );
+        assert!(
+            proc.key_events.is_empty(),
+            "a non-passcode hit produces no key output"
+        );
         app.voice_toggle_dispatch(proc.keypress_count(), &proc.last_command());
-        assert!(!on(), "a non-passcode hit while off must not flip the toggle");
+        assert!(
+            !on(),
+            "a non-passcode hit while off must not flip the toggle"
+        );
         // a non-passcode hit while off must not flip the switch
         // passcode hits are swallowed too (listening is derived from the passcode configuration, not an independent switch)
         proc.set_passcode_cmd("");
         proc.emit_v2_triggers(vec![trig(5.0, "pass")]);
-        assert_eq!(proc.keypress_count(), 3, "passcode disabled: a hit while off does not advance either");
+        assert_eq!(
+            proc.keypress_count(),
+            3,
+            "passcode disabled: a hit while off does not advance either"
+        );
         app.voice_toggle_dispatch(proc.keypress_count(), &proc.last_command());
-        assert!(!on(), "passcode disabled: the passcode cannot restore it while off (fully swallowed)");
+        assert!(
+            !on(),
+            "passcode disabled: the passcode cannot restore it while off (fully swallowed)"
+        );
         std::fs::remove_dir_all("PROBE_TEST_DIR_VLISTEN").ok();
     }
 
@@ -3796,7 +4084,10 @@ mod tests {
         // 4) Deleting cmd2 -> leftover references elsewhere (cmd1's list) are cleaned up; if the panel is editing it, the panel closes
         app.mutex_editor_open = Some("cmd2".into());
         app.delete_command("cmd2");
-        assert!(app.mutex_editor_open.is_none(), "the panel of a deleted command must auto-close");
+        assert!(
+            app.mutex_editor_open.is_none(),
+            "the panel of a deleted command must auto-close"
+        );
         assert_eq!(
             app.mutex_set_of("cmd1"),
             vec!["cmd3".to_string()],
@@ -3823,7 +4114,10 @@ mod tests {
         app.mutex_editor_open = Some("cmd1".into());
         app.mutex_edit_for = Some("cmd1".into());
         app.mutex_edit = vec!["cmd2".into()];
-        assert!(app.mutex_dirty("cmd1"), "buffer differs from cfg -> must count as dirty");
+        assert!(
+            app.mutex_dirty("cmd1"),
+            "buffer differs from cfg -> must count as dirty"
+        );
         // buffer differs from cfg -> must be considered dirty
         app.switch_mutex_editor_to("cmd3");
         assert_eq!(

@@ -129,7 +129,9 @@ impl ViqApp {
             ClearKey,
             GenProtoSingle,
             LaunchOsk(String),
-            SetMode(String), // Trigger mode, three states (tap/toggle/macro)
+            SetMode(String),    // Trigger mode, four states (tap/toggle/macro/hold)
+            SetHoldRepeat(u32), // Hold route: 0 = hold, > 0 = repeat-press interval (ms)
+            SetTapHold(u32),    // Tap mode: key-down duration (ms)
         }
         let mut actions: Vec<Action> = Vec::new();
         let phrase = self
@@ -204,9 +206,9 @@ impl ViqApp {
             ui.colored_label(WARN_COLOR, t(k::UI_HINT_NO_RECS));
         }
 
+        let mut mode_sel = cur_mode.clone();
         ui.horizontal(|ui| {
             ui.label(t(k::UI_LBL_TRIGGER_MODE));
-            let mut mode_sel = cur_mode.clone();
             egui::ComboBox::from_id_salt(format!("mode_select_{cmd}"))
                 .selected_text(mode_label(&mode_sel))
                 .width(110.0)
@@ -224,6 +226,11 @@ impl ViqApp {
                     // Macro: also not offered for passcode pronunciations (a passcode means zero key output, which contradicts a macro)
                     if !is_passcode {
                         ui.selectable_value(&mut mode_sel, "macro".to_string(), t(k::UI_OPT_MACRO));
+                        ui.selectable_value(
+                            &mut mode_sel,
+                            "hold".to_string(),
+                            t(k::UI_OPT_HOLD_ROUTE),
+                        );
                     }
                 });
             if cur_mode == "macro" {
@@ -234,15 +241,77 @@ impl ViqApp {
                     self.macro_edit_for = None; // Force the buffer to reload for this command
                 }
             }
+            if mode_sel == "tap" {
+                let cur = self
+                    .cfg
+                    .get("commands")
+                    .and_then(|v| v.get(cmd))
+                    .and_then(|c| c.get("tap_hold_ms"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30) as u32;
+                if self.tap_hold_for.as_deref() != Some(cmd) {
+                    self.tap_hold_for = Some(cmd.to_string());
+                    self.tap_hold_buf = cur.to_string();
+                }
+                let resp = ui
+                    .add_sized(
+                        [56.0, 20.0],
+                        egui::TextEdit::singleline(&mut self.tap_hold_buf),
+                    )
+                    .on_hover_text(t(k::UI_HINT_TAP_HOLD));
+                let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if resp.lost_focus() || enter {
+                    match self.tap_hold_buf.trim().parse::<u32>() {
+                        Ok(v) => {
+                            let ms = v.clamp(1, 1000);
+                            self.tap_hold_buf = ms.to_string();
+                            if ms != cur {
+                                actions.push(Action::SetTapHold(ms));
+                            }
+                        }
+                        Err(_) => self.tap_hold_buf = cur.to_string(),
+                    }
+                }
+            }
             if mode_sel != cur_mode {
-                actions.push(Action::SetMode(mode_sel));
+                actions.push(Action::SetMode(mode_sel.clone()));
             }
             ui.weak(match cur_mode.as_str() {
                 "toggle" => t(k::UI_HINT_TOGGLE_PRESS),
                 "macro" => t(k::UI_HINT_MACRO_MODE),
+                "hold" => t(k::UI_HINT_HOLD_ROUTE),
                 _ => t(k::UI_HINT_TAP),
             });
         });
+        if mode_sel == "hold" {
+            ui.horizontal(|ui| {
+                ui.label(t(k::UI_LBL_HOLD_REPEAT));
+                let cur = self
+                    .cfg
+                    .get("commands")
+                    .and_then(|v| v.get(cmd))
+                    .and_then(|c| c.get("hold_repeat_ms"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let mut repeat = cur;
+                egui::ComboBox::from_id_salt(format!("hold_repeat_{cmd}"))
+                    .selected_text(if repeat == 0 {
+                        t(k::UI_OPT_HOLD_REPEAT_OFF)
+                    } else {
+                        format!("{repeat} ms")
+                    })
+                    .width(110.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut repeat, 0, t(k::UI_OPT_HOLD_REPEAT_OFF));
+                        for v in [80u32, 120, 200, 300] {
+                            ui.selectable_value(&mut repeat, v, format!("{v} ms"));
+                        }
+                    });
+                if repeat != cur {
+                    actions.push(Action::SetHoldRepeat(repeat));
+                }
+            });
+        }
         if cur_mode == "macro" {
             ui.horizontal(|ui| {
                 ui.label(t(k::UI_LBL_KEY_MAPPING));
@@ -554,6 +623,19 @@ impl ViqApp {
                         crate::lang::tf(k::MSG_TRIGGER_MODE_SET, &[("{mode}", &mode_label(&m))]);
                     let line = self.status.clone();
                     self.log(&line);
+                }
+                Action::SetHoldRepeat(ms) => {
+                    self.set_cmd_field(cmd, "hold_repeat_ms", serde_json::json!(ms));
+                    self.persist_cfg();
+                    self.status = format!("hold repeat: {ms} ms");
+                }
+                Action::SetTapHold(ms) => {
+                    self.set_cmd_field(cmd, "tap_hold_ms", serde_json::json!(ms));
+                    self.persist_cfg();
+                    self.status = crate::lang::tf(
+                        k::MSG_TAP_HOLD_SET,
+                        &[("{ms}", &ms.to_string())],
+                    );
                 }
                 Action::GenProtoSingle => self.start_proto_single(cmd),
                 Action::LaunchOsk(target) => self.launch_osk(Some(&target)),

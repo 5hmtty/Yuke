@@ -69,7 +69,7 @@ pub(super) struct CmdRow {
     pub enabled: bool,
     pub recs: usize,
     pub mode: String,
-    /// "Multi-pronunciation" display value: explicit checkbox > template-derived (exp_nuclei >= 2)
+    /// "Multi-nucleus" display value: explicit checkbox > template-derived (exp_nuclei >= 2)
     pub multi: bool,
 }
 
@@ -424,7 +424,7 @@ impl ViqApp {
             GenProtoFull,
             AddCommand,
             ToggleAll(bool), // Header select-all: one log entry per save (unlike the per-row toggle)
-            ToggleMulti(String, bool), // Multi-pronunciation checkbox: persists multi_nuclei
+            ToggleMulti(String, bool), // Multi-nucleus checkbox: persists multi_nuclei
         }
         let mut actions: Vec<Action> = Vec::new();
 
@@ -747,13 +747,17 @@ impl ViqApp {
                 Action::Toggle(name, on) => {
                     self.set_cmd_field(&name, "enabled", serde_json::Value::Bool(on));
                     self.persist_cfg();
-                    self.log(&crate::tfmt!("pronunciation {name} enabled -> {on}", name, on));
+                    self.log(&crate::tfmt!(
+                        "pronunciation {name} enabled -> {on}",
+                        name,
+                        on
+                    ));
                 }
                 Action::ToggleMulti(name, on) => {
                     self.set_cmd_field(&name, "multi_nuclei", serde_json::Value::Bool(on));
                     self.persist_cfg();
                     self.log(&crate::tfmt!(
-                        "pronunciation {name} multi-pronunciation -> {on} (applies the next time recognition starts)",
+                        "pronunciation {name} multi-nucleus -> {on} (applies the next time recognition starts)",
                         name,
                         on
                     ));
@@ -822,7 +826,11 @@ impl ViqApp {
                 Action::SetKey(name, key) => {
                     self.set_cmd_field(&name, "key", serde_json::Value::String(key.clone()));
                     self.persist_cfg();
-                    self.log(&crate::tfmt!("pronunciation {name} key -> {key}", name, key));
+                    self.log(&crate::tfmt!(
+                        "pronunciation {name} key -> {key}",
+                        name,
+                        key
+                    ));
                 }
                 Action::OpenMacroEditor(name) => {
                     self.macro_editor_open = Some(name);
@@ -953,8 +961,7 @@ impl ViqApp {
                         ui.label(t(k::UI_LBL_REFRACTORY));
                         ui.horizontal(|ui| {
                             let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.refr_buf)
-                                    .desired_width(160.0),
+                                egui::TextEdit::singleline(&mut self.refr_buf).desired_width(160.0),
                             );
                             let entered =
                                 resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1095,6 +1102,69 @@ impl ViqApp {
                         });
                         ui.end_row();
 
+                        // -- Key HUD (semi-transparent key-state overlay) --
+                        ui.label(t(k::UI_LBL_HUD));
+                        ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            let mut on = self.settings.hud_enabled;
+                            if ui.checkbox(&mut on, "").changed() {
+                                self.settings.hud_enabled = on;
+                                // sync_hud saves the edit rectangle before dropping the handle.
+                                self.sync_hud();
+                                self.persist_settings();
+                                self.status = t(k::MSG_SAVED_LIVE);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(t(k::UI_LBL_HUD_EDIT));
+                        ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            let mut edit = self.settings.hud_edit;
+                            let resp = ui.add_enabled(
+                                self.settings.hud_enabled,
+                                egui::Checkbox::new(&mut edit, ""),
+                            );
+                            if resp.changed() {
+                                self.settings.hud_edit = edit;
+                                crate::hud::set_edit_mode(edit);
+                                if !edit {
+                                    self.remember_hud_rect();
+                                    self.persist_settings();
+                                }
+                                self.status = t(k::MSG_SAVED_LIVE);
+                            }
+                            ui.weak(t(k::UI_HINT_HUD_EDIT));
+                        });
+                        ui.end_row();
+
+                        ui.label(t(k::UI_LBL_HUD_OPACITY));
+                        ui.horizontal(|ui| {
+                            // Align with the other controls in this column (a checkbox needs the
+                            // icon inset, a slider does not); the value sits to the right.
+                            ui.spacing_mut().slider_width = 160.0;
+                            let mut op = self.settings.hud_opacity;
+                            let resp = ui.add(
+                                egui::Slider::new(&mut op, 0.3..=0.9).show_value(false),
+                            );
+                            if resp.changed() {
+                                self.settings.hud_opacity = op;
+                                crate::hud::set_opacity(op as f32);
+                            }
+                            if resp.drag_stopped() || resp.clicked() {
+                                self.persist_settings();
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.0}%",
+                                    self.settings.hud_opacity * 100.0
+                                ))
+                                .size(12.0)
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                        ui.end_row();
+
                         // -- Keys --
                         ui.vertical(|ui| {
                             ui.add_space(8.0);
@@ -1210,13 +1280,9 @@ impl ViqApp {
                             }
                         });
                         ui.end_row();
-                        // Response speed: identity-window right lookahead from 0 to 0.13 s, labelled only at the two ends (fast / slow).
+                        // Response speed: a drag bar with four discrete steps (plus 0).
                         ui.label(t(k::UI_LBL_RESPONSIVENESS));
                         ui.horizontal(|ui| {
-                            let font = egui::FontId::proportional(13.0);
-                            let txt_fast = t(k::UI_LBL_RESP_FAST);
-                            let txt_slow = t(k::UI_LBL_RESP_SLOW);
-                            let gap = 12.0_f32;
                             let (tw, th) = (160.0_f32, 20.0_f32);
                             let hpad = 5.0_f32;
                             let (rect, resp) = ui.allocate_exact_size(
@@ -1227,8 +1293,13 @@ impl ViqApp {
                             let x0 = tl + hpad;
                             let x1 = tr - hpad;
                             let mid = rect.center().y;
-                            let v = (self.settings.ident_fwd_sec / 0.13).clamp(0.0, 1.0) as f32;
-                            let hx = x0 + v * (x1 - x0);
+                            let levels = super::IDENT_FWD_LEVELS;
+                            let idx = levels
+                                .iter()
+                                .position(|v| (v - self.settings.ident_fwd_sec).abs() < 1e-9)
+                                .unwrap_or(2);
+                            let ratio = idx as f32 / (levels.len() - 1) as f32;
+                            let hx = x0 + ratio * (x1 - x0);
                             {
                                 let vis = ui.visuals();
                                 let p = ui.painter();
@@ -1261,26 +1332,12 @@ impl ViqApp {
                                     egui::CornerRadius::same(2),
                                     vis.widgets.active.bg_fill,
                                 );
-                                p.text(
-                                    egui::pos2(rect.left() - gap, mid),
-                                    egui::Align2::RIGHT_CENTER,
-                                    txt_fast.clone(),
-                                    font.clone(),
-                                    vis.weak_text_color(),
-                                );
-                                p.text(
-                                    egui::pos2(rect.right() + gap, mid),
-                                    egui::Align2::LEFT_CENTER,
-                                    txt_slow.clone(),
-                                    font.clone(),
-                                    vis.weak_text_color(),
-                                );
                             }
                             if resp.dragged() || resp.clicked() {
                                 if let Some(pos) = resp.interact_pointer_pos() {
-                                    let f = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0) as f64;
-                                    self.settings.ident_fwd_sec =
-                                        ((f * 0.13 * 100.0).round() / 100.0).clamp(0.0, 0.13);
+                                    let f = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                                    let i = (f * (levels.len() - 1) as f32).round() as usize;
+                                    self.settings.ident_fwd_sec = levels[i.min(levels.len() - 1)];
                                 }
                             }
                             if resp.drag_stopped() || resp.clicked() {
@@ -1288,6 +1345,15 @@ impl ViqApp {
                                 self.status = t(k::MSG_SAVED_RESTART_REBUILD);
                             }
                             resp.on_hover_text(t(k::UI_HINT_RESPONSIVENESS));
+                            // Value sits where the old "slow" label was; the track keeps its place.
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.0} ms",
+                                    self.settings.ident_fwd_sec * 1000.0
+                                ))
+                                .size(12.0)
+                                .color(ui.visuals().weak_text_color()),
+                            );
                         });
                         ui.end_row();
                         ui.label(t(k::UI_CHK_NONVOICE_REJECT));
@@ -1305,7 +1371,9 @@ impl ViqApp {
                         ui.horizontal(|ui| {
                             ui.add_space(160.0 - ui.spacing().icon_width);
                             let available = crate::sv::model_available();
-                            let mut sv = self.settings.sv_gate;
+                            // With the optional model missing the checkbox is
+                            // disabled and shown empty, not checked-but-disabled.
+                            let mut sv = available && self.settings.sv_gate;
                             if ui
                                 .add_enabled(available, egui::Checkbox::new(&mut sv, ""))
                                 .changed()
@@ -1313,9 +1381,6 @@ impl ViqApp {
                                 self.settings.sv_gate = sv;
                                 self.persist_settings();
                                 self.status = t(k::MSG_SAVED_RESTART);
-                            }
-                            if !available {
-                                ui.weak(t(k::UI_HINT_SV_MODEL_MISSING));
                             }
                         });
                         ui.end_row();

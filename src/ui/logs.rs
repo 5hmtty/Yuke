@@ -197,16 +197,16 @@ impl ViqApp {
                 .lock()
                 .map(|mut p| p.drain_macro_notices())
                 .unwrap_or_default();
-            for (cmd, kind) in notices {
-                let line = if kind == "cap" {
+            for n in notices {
+                let line = if n.kind == crate::engine::gate::MacroNoticeKind::Cap {
                     crate::lang::tf(
                         k::MSG_MACRO_CONCURRENCY_IGNORED,
-                        &[("{cmd}", &self.cmd_display(&cmd))],
+                        &[("{cmd}", &self.cmd_display(&n.cmd))],
                     )
                 } else {
                     crate::lang::tf(
                         k::MSG_MACRO_RUNNING_IGNORED,
-                        &[("{cmd}", &self.cmd_display(&cmd))],
+                        &[("{cmd}", &self.cmd_display(&n.cmd))],
                     )
                 };
                 self.status = line.clone();

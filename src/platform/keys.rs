@@ -509,19 +509,34 @@ fn send_mouse(flags: u32, mouse_data: u32) {
 }
 
 /// Simulate pressing (without releasing) a key. Supports keyboard letters and named keys (SPACE/SHIFT etc.),
-/// the left mouse button (LBUTTON), and chord sequences (CTRL+E: CTRL down, then E)
+/// the left mouse button (LBUTTON), and chord sequences (CTRL+E: CTRL down, then E).
+/// Every key goes through a small lease table so toggle/macro/hold can share a
+/// key without one source releasing another source's key.
 pub fn key_down(key: &str) {
-    for k in parse_key_seq(key) {
-        send_down(&k);
+    let seq = parse_key_seq(key);
+    if seq.is_empty() {
+        return;
     }
+    for k in seq {
+        if crate::hud::acquire_key(&k) {
+            send_down(&k);
+        }
+    }
+    crate::hud::note_last(key);
 }
 
 /// Simulate releasing a key (chords release in reverse: main key first, then the modifiers)
 pub fn key_up(key: &str) {
     let seq = parse_key_seq(key);
-    for k in seq.iter().rev() {
-        send_up(k);
+    if seq.is_empty() {
+        return;
     }
+    for k in seq.iter().rev() {
+        if crate::hud::release_key(k) {
+            send_up(k);
+        }
+    }
+    crate::hud::notify_key_changed();
 }
 
 pub fn message_beep(kind: u32) {
@@ -537,27 +552,12 @@ pub fn press_key(key: &str) {
 }
 
 pub fn press_key_hold(key: &str, hold_ms: u64) {
-    let seq = parse_key_seq(key);
-    if seq.is_empty() {
+    if parse_key_seq(key).is_empty() {
         return;
     }
-    if seq.len() == 1 {
-        send_down(&seq[0]);
-        std::thread::sleep(std::time::Duration::from_millis(hold_ms));
-        send_up(&seq[0]);
-        return;
-    }
-    // Chord: modifiers first
-    for k in &seq[..seq.len() - 1] {
-        send_down(k);
-    }
-    let main = seq.last().unwrap();
-    send_down(main);
+    key_down(key);
     std::thread::sleep(std::time::Duration::from_millis(hold_ms));
-    send_up(main);
-    for k in seq[..seq.len() - 1].iter().rev() {
-        send_up(k);
-    }
+    key_up(key);
 }
 
 #[cfg(test)]

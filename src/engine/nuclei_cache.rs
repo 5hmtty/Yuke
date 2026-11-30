@@ -2,14 +2,14 @@
 //! to build the syllable-nucleus templates (80 ms row grid); with hundreds of recordings that is seconds
 //! of model inference -- the bulk of startup time.
 
-//! Wiring contract: this module owns all cache logic; udkws_v2.rs only needs three pub(crate) symbols
-//! (classify_recording, build_nuclei_template_for_cmd, write_json_atomic_v2),
+//! Wiring contract: this module owns all cache logic; the engine layer only needs three pub(crate) symbols
+//! (classify_recording and write_json_atomic_v2 from proto_io, build_nuclei_template_for_cmd from templates),
 //! and from_model_dir has exactly one wiring point, the `load_or_build` call.
 
 use anyhow::Context;
 use std::collections::{BTreeMap, HashMap};
 
-const CACHE_VERSION: u32 = 6; // 6: template row times unified on the 80 ms grid (rows8)
+const CACHE_VERSION: u32 = 7; // 7: identity-window default changed (0.16 -> 0.04)
 
 fn cache_version() -> u32 {
     CACHE_VERSION
@@ -175,7 +175,7 @@ fn cache_path(model_dir: &str) -> std::path::PathBuf {
     std::path::Path::new(model_dir).join("nuclei_templates_v2.json.enc")
 }
 
-/// Command -> expected nucleus count derived from templates (feeds the UI's multi-pronunciation state; missing cache -> empty map).
+/// Command -> expected nucleus count derived from templates (feeds the UI's multi-nucleus state; missing cache -> empty map).
 pub fn exp_nuclei_map(model_dir: &str) -> std::collections::HashMap<String, usize> {
     match read_cache(model_dir) {
         Ok(doc) if doc.version == cache_version() => doc
@@ -201,7 +201,7 @@ fn write_cache(model_dir: &str, doc: &CacheDoc) -> anyhow::Result<()> {
     crate::udkws_v2::write_json_atomic_v2(&cache_path(model_dir), &json)
 }
 
-/// Syllable-length prior (same expression as the end of build_nuclei_templates: sum/len*0.08 -- floating point is not associative,
+/// Syllable-length prior (same expression as the end of `templates::build_nuclei_templates`: sum/len*0.08 -- floating point is not associative,
 /// so the sum must run in the same order to match the on-the-fly value bit for bit)
 fn prior_from_med_rows(med_rows: &[f64]) -> f64 {
     med_rows.iter().sum::<f64>() / med_rows.len().max(1) as f64 * 0.08
@@ -218,14 +218,88 @@ pub struct NucleiCacheStats {
     pub rebuilt_names: Vec<String>,
 }
 
+/// Templates for one command set, aligned with `cmds`, plus `stats` describing how they were obtained.
+///
+/// `per_cmd[i].exp_nuclei` is still the template-derived value (median across the recordings); the phrase
+/// syllable count and the `multi_nuclei` override are applied afterwards by `construct::plan_templates`.
+pub(crate) struct LoadedTemplates {
+    pub per_cmd: Vec<crate::udkws_v2::CommandTemplate>,
+    /// Syllable-length prior (same expression as the tail of `templates::build_nuclei_templates`, bit for bit)
+    pub prior: f64,
+    pub stats: NucleiCacheStats,
+}
+
+/// Template -> disk entry. The one place where f32/f64 become bit patterns; a second copy of this
+/// conversion is how "cache and build agree bit for bit" would silently break.
+fn entry_from_template(fingerprint: String, t: &crate::udkws_v2::CommandTemplate) -> CmdEntry {
+    CmdEntry {
+        rec_fingerprint: fingerprint,
+        centroid_bits: t.centroid.iter().map(|x| x.to_bits()).collect(),
+        med_rows_bits: t.med_rows.to_bits(),
+        seq_bits: t
+            .seq
+            .as_ref()
+            .map(|s| {
+                s.recs
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .map(|c| c.iter().map(|x| x.to_bits()).collect())
+                            .collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        exp_nuclei: t.exp_nuclei,
+    }
+}
+
+/// Disk entry -> template (the inverse of `entry_from_template`)
+fn template_from_entry(e: &CmdEntry) -> crate::udkws_v2::CommandTemplate {
+    crate::udkws_v2::CommandTemplate {
+        centroid: e.centroid_bits.iter().map(|&b| f32::from_bits(b)).collect(),
+        med_rows: f64::from_bits(e.med_rows_bits),
+        exp_nuclei: e.exp_nuclei,
+        seq: (!e.seq_bits.is_empty()).then(|| crate::udkws_v2::CmdSeqTemplate {
+            recs: e
+                .seq_bits
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|c| c.iter().map(|&b| f32::from_bits(b)).collect())
+                        .collect()
+                })
+                .collect(),
+            n: e.exp_nuclei,
+        }),
+    }
+}
+
+/// Whether a cached entry can be used as-is. Each clause is an invalidation rule.
+fn entry_is_valid(e: &CmdEntry, fingerprint: &str, out_dim: usize) -> bool {
+    e.rec_fingerprint == fingerprint
+        && e.centroid_bits.len() == out_dim
+        && e.centroid_bits.iter().all(|&b| f32::from_bits(b).is_finite())
+        // med_rows is always >= 3.0 (median_of.max(3.0)); a missing field defaults to 0 and is rejected
+        && f64::from_bits(e.med_rows_bits) >= 3.0
+        && e.exp_nuclei >= 1
+        // A single-nucleus command never has a sequence. Multi-nucleus commands may lack one
+        // when every recording's character split failed; runtime grouping handles that fallback.
+        && (e.exp_nuclei >= 2 || e.seq_bits.is_empty())
+        && e.seq_bits.iter().all(|r| {
+            !r.is_empty()
+                && r.iter().all(|c| {
+                    c.len() == out_dim && c.iter().all(|&b| f32::from_bits(b).is_finite())
+                })
+        })
+}
+
 /// Load syllable-nucleus templates at startup: try the cache first -- a full hit skips encoding; if an invalidation key changed,
 /// only the affected commands are recomputed and the rest come from the cache; the document is written back afterwards with
-/// other commands' entries merged in. Returns (cents, prior, med_rows, seq_recs, exp_nuclei, stats); cents/prior match a full
-/// on-the-fly build_nuclei_templates bit for bit (same med_rows order, same prior formula); seq_recs/exp_nuclei carry the
-/// sequence templates (old caches are invalidated and rebuilt naturally).
-
+/// other commands' entries merged in. `cents`/`prior` match a full on-the-fly `templates::build_nuclei_templates` bit for bit (same med_rows
+/// order, same prior formula).
+///
 /// Encoding failure (e.g. a command with no recordings) propagates as Err -- same semantics as the direct path (from_model_dir degrades).
-#[allow(clippy::type_complexity)]
 pub(crate) fn load_or_build(
     enc: &mut crate::udkws_v2::Encoder256,
     cr_dir: &std::path::Path,
@@ -233,14 +307,7 @@ pub(crate) fn load_or_build(
     model_dir: &str,
     k: usize,
     gate: f64,
-) -> anyhow::Result<(
-    Vec<Vec<f32>>,
-    f64,
-    Vec<f64>,
-    Vec<crate::udkws_v2::CmdSeqTemplate>,
-    Vec<usize>,
-    NucleiCacheStats,
-)> {
+) -> anyhow::Result<LoadedTemplates> {
     let t0 = std::time::Instant::now();
     let enc_md5 = enc.src_md5.clone();
     let fps = fingerprints_for(cr_dir, cmds, cmds)?;
@@ -252,65 +319,30 @@ pub(crate) fn load_or_build(
         }
     };
     let structural_ok = doc.structural_ok(&enc_md5, k);
-    let mut cents: Vec<Vec<f32>> = Vec::with_capacity(cmds.len());
-    let mut med_rows: Vec<f64> = Vec::with_capacity(cmds.len());
-    let mut seqs: Vec<crate::udkws_v2::CmdSeqTemplate> = Vec::with_capacity(cmds.len());
-    let mut exps: Vec<usize> = Vec::with_capacity(cmds.len());
+    let mut per_cmd: Vec<crate::udkws_v2::CommandTemplate> = Vec::with_capacity(cmds.len());
     let mut stats = NucleiCacheStats {
         cache_loaded,
         ..Default::default()
     };
     for cmd in cmds {
+        let fp = fps.get(cmd).map(String::as_str).unwrap_or("");
         let hit = structural_ok
-            && doc.commands.get(cmd).is_some_and(|e| {
-                e.rec_fingerprint == fps.get(cmd).map(String::as_str).unwrap_or("")
-                    && e.centroid_bits.len() == enc.out_dim
-                    && e.centroid_bits.iter().all(|&b| f32::from_bits(b).is_finite())
-                    // med_rows is always >= 3.0 (median_of.max(3.0)); a missing field defaults to 0 and is rejected
-                    && f64::from_bits(e.med_rows_bits) >= 3.0
-                    // Sequence-template v2 fields: expected nuclei >= 1; sequence entries are checked for dimension and finiteness;
-                    // consistency: n == 1 <=> no sequence (single-character commands never build one, so a half-stale document cannot match)
-                    && e.exp_nuclei >= 1
-                    && ((e.exp_nuclei < 2 && e.seq_bits.is_empty())
-                        || (e.exp_nuclei >= 2 && !e.seq_bits.is_empty()))
-                    && e.seq_bits.iter().all(|r| {
-                        !r.is_empty()
-                            && r.iter().all(|c| {
-                                c.len() == enc.out_dim
-                                    && c.iter().all(|&b| f32::from_bits(b).is_finite())
-                            })
-                    })
-            });
+            && doc
+                .commands
+                .get(cmd)
+                .is_some_and(|e| entry_is_valid(e, fp, enc.out_dim));
         if hit {
-            let e = &doc.commands[cmd.as_str()];
-            cents.push(e.centroid_bits.iter().map(|&b| f32::from_bits(b)).collect());
-            med_rows.push(f64::from_bits(e.med_rows_bits));
-            seqs.push(crate::udkws_v2::CmdSeqTemplate {
-                recs: e
-                    .seq_bits
-                    .iter()
-                    .map(|r| {
-                        r.iter()
-                            .map(|c| c.iter().map(|&b| f32::from_bits(b)).collect())
-                            .collect()
-                    })
-                    .collect(),
-                n: e.exp_nuclei,
-            });
-            exps.push(e.exp_nuclei);
+            per_cmd.push(template_from_entry(&doc.commands[cmd.as_str()]));
             stats.hit_cmds += 1;
         } else {
             let t = crate::udkws_v2::build_nuclei_template_for_cmd(enc, cr_dir, cmd, cmds, gate)
                 .with_context(|| format!("syllable-nucleus template build failed (command {cmd})"))?;
-            cents.push(t.centroid);
-            med_rows.push(t.med_rows);
-            seqs.push(t.seq);
-            exps.push(t.exp_nuclei);
+            per_cmd.push(t);
             stats.rebuilt_cmds += 1;
             stats.rebuilt_names.push(cmd.clone());
         }
     }
-    let prior = prior_from_med_rows(&med_rows);
+    let prior = prior_from_med_rows(&per_cmd.iter().map(|t| t.med_rows).collect::<Vec<_>>());
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     if stats.rebuilt_cmds == 0 {
         eprintln!(
@@ -331,38 +363,43 @@ pub(crate) fn load_or_build(
             cmds.len()
         );
     }
-    if stats.rebuilt_cmds > 0 || !structural_ok {
-        if !structural_ok {
-            doc.commands.clear();
-        }
-        for (i, cmd) in cmds.iter().enumerate() {
-            doc.commands.insert(
-                cmd.clone(),
-                CmdEntry {
-                    rec_fingerprint: fps.get(cmd).cloned().unwrap_or_default(),
-                    centroid_bits: cents[i].iter().map(|x| x.to_bits()).collect(),
-                    med_rows_bits: med_rows[i].to_bits(),
-                    seq_bits: seqs[i]
-                        .recs
-                        .iter()
-                        .map(|r| {
-                            r.iter()
-                                .map(|c| c.iter().map(|x| x.to_bits()).collect())
-                                .collect()
-                        })
-                        .collect(),
-                    exp_nuclei: exps[i],
-                },
-            );
-        }
-        doc.version = cache_version();
-        doc.k = k;
-        doc.encoder_md5 = enc_md5;
+    let loaded = LoadedTemplates {
+        per_cmd,
+        prior,
+        stats,
+    };
+    if loaded.stats.rebuilt_cmds > 0 || !structural_ok {
+        merge_into_cache(&mut doc, cmds, &fps, &loaded, &enc_md5, k, structural_ok);
         if let Err(e) = write_cache(model_dir, &doc) {
             eprintln!("[engine][WARN] failed to write the syllable-nucleus template cache (recomputed on the next start): {e:#}");
         }
     }
-    Ok((cents, prior, med_rows, seqs, exps, stats))
+    Ok(loaded)
+}
+
+/// Write the freshly computed commands back into the document, keeping the other commands' entries
+/// (a partial rebuild must not drop the rest of the cache). A structurally invalid document is
+/// discarded wholesale first: its other entries were built under a different encoder / k / cache
+/// version, and mixing them with the new ones would let an unrecomputed command match stale centroids.
+fn merge_into_cache(
+    doc: &mut CacheDoc,
+    cmds: &[String],
+    fps: &HashMap<String, String>,
+    loaded: &LoadedTemplates,
+    enc_md5: &str,
+    k: usize,
+    structural_ok: bool,
+) {
+    if !structural_ok {
+        doc.commands.clear();
+    }
+    for (cmd, t) in cmds.iter().zip(&loaded.per_cmd) {
+        let fp = fps.get(cmd).cloned().unwrap_or_default();
+        doc.commands.insert(cmd.clone(), entry_from_template(fp, t));
+    }
+    doc.version = cache_version();
+    doc.k = k;
+    doc.encoder_md5 = enc_md5.to_string();
 }
 
 // Generation writes: gen_embed_proto / gen_embed_proto_single
@@ -383,14 +420,9 @@ pub(crate) fn store_full(
     k: usize,
     cr_dir: &std::path::Path,
     cmds: &[String],
-    cents: &[Vec<f32>],
-    med_rows: &[f64],
-    seqs: &[crate::udkws_v2::CmdSeqTemplate],
-    exps: &[usize],
+    templates: &[crate::udkws_v2::CommandTemplate],
 ) {
-    if let Err(e) = store_full_impl(
-        model_dir, enc_md5, k, cr_dir, cmds, cents, med_rows, seqs, exps,
-    ) {
+    if let Err(e) = store_full_impl(model_dir, enc_md5, k, cr_dir, cmds, templates) {
         eprintln!("[engine][WARN] failed to update the syllable-nucleus template cache (result unaffected): {e:#}");
     }
 }
@@ -401,45 +433,20 @@ fn store_full_impl(
     k: usize,
     cr_dir: &std::path::Path,
     cmds: &[String],
-    cents: &[Vec<f32>],
-    med_rows: &[f64],
-    seqs: &[crate::udkws_v2::CmdSeqTemplate],
-    exps: &[usize],
+    templates: &[crate::udkws_v2::CommandTemplate],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        cmds.len() == cents.len()
-            && cmds.len() == med_rows.len()
-            && cmds.len() == seqs.len()
-            && cmds.len() == exps.len(),
-        "cmds/cents/med_rows/seqs/exps length mismatch: {} {} {} {} {}",
+        cmds.len() == templates.len(),
+        "cmds/templates length mismatch: {} vs {}",
         cmds.len(),
-        cents.len(),
-        med_rows.len(),
-        seqs.len(),
-        exps.len()
+        templates.len()
     );
     // Structural key supplied by the caller (= enc.src_md5, the md5 of the decrypted encoder contents; see the load_or_build note)
     let fps = fingerprints_for(cr_dir, cmds, cmds)?;
     let mut doc = load_doc_for_merge(model_dir, enc_md5, k);
-    for (i, cmd) in cmds.iter().enumerate() {
-        doc.commands.insert(
-            cmd.clone(),
-            CmdEntry {
-                rec_fingerprint: fps.get(cmd).cloned().unwrap_or_default(),
-                centroid_bits: cents[i].iter().map(|x| x.to_bits()).collect(),
-                med_rows_bits: med_rows[i].to_bits(),
-                seq_bits: seqs[i]
-                    .recs
-                    .iter()
-                    .map(|r| {
-                        r.iter()
-                            .map(|c| c.iter().map(|x| x.to_bits()).collect())
-                            .collect()
-                    })
-                    .collect(),
-                exp_nuclei: exps[i],
-            },
-        );
+    for (cmd, t) in cmds.iter().zip(templates) {
+        let fp = fps.get(cmd).cloned().unwrap_or_default();
+        doc.commands.insert(cmd.clone(), entry_from_template(fp, t));
     }
     doc.version = cache_version();
     doc.k = k;
@@ -476,25 +483,9 @@ fn store_single_impl(
     // Structural key = md5 of the decrypted encoder contents (same source as load_or_build; see that function's note)
     let enc_md5 = enc.src_md5.clone();
     let mut doc = load_doc_for_merge(model_dir, &enc_md5, k);
-    doc.commands.insert(
-        cmd.to_string(),
-        CmdEntry {
-            rec_fingerprint: fps.get(cmd).cloned().unwrap_or_default(),
-            centroid_bits: t.centroid.iter().map(|x| x.to_bits()).collect(),
-            med_rows_bits: t.med_rows.to_bits(),
-            seq_bits: t
-                .seq
-                .recs
-                .iter()
-                .map(|r| {
-                    r.iter()
-                        .map(|c| c.iter().map(|x| x.to_bits()).collect())
-                        .collect()
-                })
-                .collect(),
-            exp_nuclei: t.exp_nuclei,
-        },
-    );
+    let fp = fps.get(cmd).cloned().unwrap_or_default();
+    doc.commands
+        .insert(cmd.to_string(), entry_from_template(fp, &t));
     doc.version = cache_version();
     doc.k = k;
     doc.encoder_md5 = enc_md5;
@@ -516,6 +507,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    // -- Cache entry validity --
+
+    /// One valid cached entry: 2-dim centroid, med_rows 10, `exp` nuclei and the given sequence rows.
+    fn entry_with(exp: usize, seq_rows: &[usize]) -> CmdEntry {
+        CmdEntry {
+            rec_fingerprint: "fp".into(),
+            centroid_bits: vec![0.5f32.to_bits(), (-0.5f32).to_bits()],
+            med_rows_bits: 10.0f64.to_bits(),
+            seq_bits: seq_rows
+                .iter()
+                .map(|&n| vec![vec![0.25f32.to_bits(); 2]; n])
+                .collect(),
+            exp_nuclei: exp,
+        }
+    }
+
+    /// A cache hit is refused when any invalidation rule is violated, while both supported
+    /// sequence shapes remain valid.
+    #[test]
+    fn cache_entry_validity_accepts_only_supported_shapes() {
+        let dim = 2;
+        let cases: Vec<(&str, CmdEntry, bool)> = vec![
+            ("single nucleus, no sequence", entry_with(1, &[]), true),
+            ("two nuclei, one sequence row", entry_with(2, &[1]), true),
+            (
+                "fingerprint changed",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.rec_fingerprint = "other".into();
+                    e
+                },
+                false,
+            ),
+            (
+                "centroid dimension mismatch",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.centroid_bits.pop();
+                    e
+                },
+                false,
+            ),
+            (
+                "non-finite centroid",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.centroid_bits[0] = f32::NAN.to_bits();
+                    e
+                },
+                false,
+            ),
+            (
+                "med_rows below the floor (missing field defaults to 0)",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.med_rows_bits = 0.0f64.to_bits();
+                    e
+                },
+                false,
+            ),
+            ("zero expected nuclei", entry_with(0, &[]), false),
+            (
+                "multi-nucleus without a sequence",
+                entry_with(2, &[]),
+                true,
+            ),
+            ("single nucleus with a sequence", entry_with(1, &[1]), false),
+            (
+                "sequence row of the wrong dimension",
+                {
+                    let mut e = entry_with(2, &[1]);
+                    e.seq_bits[0][0].pop();
+                    e
+                },
+                false,
+            ),
+            (
+                "sequence row with no characters",
+                entry_with(2, &[0]),
+                false,
+            ),
+        ];
+        for (label, e, want) in cases {
+            assert_eq!(entry_is_valid(&e, "fp", dim), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn cache_entry_without_sequence_roundtrips_as_grouping_template() {
+        let template = template_from_entry(&entry_with(3, &[]));
+        assert_eq!(template.exp_nuclei, 3);
+        assert!(template.seq.is_none());
     }
 
     // -- Pure logic --
@@ -616,7 +701,7 @@ mod tests {
             vec![3.0, 4.0, 7.25, 2.0],
             vec![3.1, 4.4, 5.9, 6.2, 3.0, 9.75],
         ] {
-            // Same expression as the tail of build_nuclei_templates in udkws_v2.rs
+            // Same expression as the tail of templates::build_nuclei_templates
             let want = med.iter().sum::<f64>() / med.len().max(1) as f64 * 0.08;
             assert_eq!(prior_from_med_rows(&med).to_bits(), want.to_bits());
         }

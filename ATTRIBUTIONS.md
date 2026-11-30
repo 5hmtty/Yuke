@@ -51,35 +51,33 @@ Yuke（语键）的运行时依赖与部分素材来自第三方项目及公开�
 
 ## 4. 运行时依赖 / Runtime dependencies
 
-| 依赖 (Dependency) | 版本 | 许可 (License) |
-| --- | --- | --- |
-| onnxruntime（外部 DLL，微软） | 1.24 | MIT |
-| ort（onnxruntime Rust 绑定） | 2.0.0-rc.13 | MIT OR Apache-2.0 |
-| eframe / egui（桌面 UI） | 0.31.1 | MIT OR Apache-2.0 |
-| cpal（音频采集） | 0.15.3 | Apache-2.0 |
-| global-hotkey（全局热键） | 0.6.4 | Apache-2.0 OR MIT |
-| anyhow | 1.0.104 | MIT OR Apache-2.0 |
-| ctrlc | 3.5.2 | MIT OR Apache-2.0 |
-| chrono | 0.4.45 | MIT OR Apache-2.0 |
-| hound（WAV 读写） | 3.5.1 | Apache-2.0 |
-| ndarray | 0.17.2 | MIT OR Apache-2.0 |
-| rustfft | 6.4.1 | MIT OR Apache-2.0 |
-| rtrb（实时无锁环形队列） | 0.3.4 | MIT OR Apache-2.0 |
-| serde / serde_json | 1.0.229 / 1.0.151 | MIT OR Apache-2.0 |
-| windows（Win32 绑定） | 0.58.0 | MIT OR Apache-2.0 |
-| windows-core（windows 绑定） | 0.58.0 | MIT OR Apache-2.0 |
-| egui_extras（egui 扩展控件） | 0.31.1 | MIT OR Apache-2.0 |
-| sonora / sonora-common-audio（WebRTC APM 的 Rust 移植，回声消除） | 0.2.0 | BSD-3-Clause |
-| ureq（检查更新 HTTP 客户端） | 2.8.0 | MIT OR Apache-2.0 |
-| winresource（构建期图标/版本资源） | 0.1.31 | MIT |
+运行时依赖均为宽松许可（MIT / Apache-2.0 / BSD-3-Clause / Zlib）；随包分发的
+onnxruntime DLL 为微软 MIT 许可。完整依赖树（含传递依赖）见 `Cargo.lock`，
+各依赖的许可全文随上游项目分发，源码可经 `cargo vendor` 或 crates.io 获取。
 
-以上许可文本的完整副本随各上游项目分发；crates.io 依赖的源码可经
-`cargo vendor` 或 crates.io 获取。完整依赖树（含传递依赖）见 `Cargo.lock`。
+Every runtime dependency is permissively licensed (MIT / Apache-2.0 /
+BSD-3-Clause / Zlib); the bundled onnxruntime DLL is Microsoft MIT. The
+complete dependency tree is recorded in `Cargo.lock`, license texts ship with
+each upstream project, and the sources are available via `cargo vendor` or
+crates.io.
 
-Full license texts are available from each upstream project; the complete
-dependency tree (including transitive dependencies) is recorded in `Cargo.lock`.
+## 5. 按键浮窗 / Key HUD
 
-## 5. 本项目许可 / This project's license
+- 分层窗口呈现与键帽绘制参考/改编自 **keycast-rs**（MIT，
+  Copyright (c) 2026 yef）：<https://github.com/yefersoncm/keycast-rs>。
+  本项目只取窗口呈现与光栅化思路，不含其全局键盘钩子、托盘、设置页或遥测。
+  许可全文：`assets/licenses/keycast-rs.txt`（分发包内为 `licenses/keycast-rs.txt`）。
+  The layered-window presentation and keycap drawing are adapted from
+  keycast-rs (MIT, Copyright (c) 2026 yef). Only the window/renderer pieces are
+  used; its global keyboard hook, tray, settings UI and telemetry are not.
+  Full license: `assets/licenses/keycast-rs.txt` (shipped as `licenses/keycast-rs.txt`).
+- 浮窗字体 **Inter Medium**（SIL Open Font License 1.1，
+  Copyright (c) 2016 The Inter Project Authors）：`assets/fonts/Inter-Medium.ttf`，
+  完整许可见 `assets/fonts/OFL.txt`（分发包内为 `licenses/Inter-OFL.txt`）。
+  The HUD bundles Inter Medium under the SIL Open Font License 1.1; the full
+  license text is in `assets/fonts/OFL.txt` (shipped as `licenses/Inter-OFL.txt`).
+
+## 6. 本项目许可 / This project's license
 
 Yuke 本体以 MIT 许可开源，见 `Cargo.toml` 的 `license = "MIT"`。
 Yuke itself is open-sourced under the MIT license (see `license = "MIT"` in `Cargo.toml`).

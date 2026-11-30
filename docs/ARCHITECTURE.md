@@ -26,9 +26,11 @@ microphone --50 ms blocks--> cpal capture --> echo cancellation (optional) --> l
                                                                    activity gate -> burst segmentation
                                                                                    |
                                                                                    v
-game <-- key injection <-- dispatch (tap/toggle/macro) <-- emission <-- syllable-nucleus counting
+game <-- key injection <-- dispatch (tap/toggle/macro/hold) <-- emission <-- syllable-nucleus counting
                                                                                    ^
                                                                   identity scoring (embedding cosine >= threshold)
+
+hold route: 80 ms rows -> rolling pooled cosine + activity gate -> hold/release -> key down/up
 ```
 
 1. **Capture / features**: 16 kHz mono; log-mel with a 25 ms window and 10 ms hop; optional per-frame mean removal in the front end.
@@ -41,11 +43,12 @@ game <-- key injection <-- dispatch (tap/toggle/macro) <-- emission <-- syllable
 ```
 src/
 ├── main.rs        entry point, CLI, data directory, settings→env bridge
-├── config.rs      commands.json (commands / macros / mutex / multi-pronunciation / gate)
+├── config.rs      commands.json (commands / macros / mutex / multi_nuclei / gate)
 ├── crypto.rs      AES-256-CTR encryption container
 ├── live.rs        capture -> processor -> key output
 ├── pak.rs         yuke.pak container
 ├── ui.rs + ui/    egui three-tab UI, dialogs, logs
+├── hud/           optional key-state overlay (raw Win32 + tiny-skia)
 ├── engine/        decision layer: udkws_v2 / gate / auto_gate / features / nuclei_cache
 ├── audio/         capture, AEC, recordings, Silero VAD
 └── platform/      key injection, elevation, single instance, update check
@@ -57,6 +60,8 @@ Modules are declared in groups at the top of `main.rs` and re-exported at the cr
 
 - **Activity gate**: the only absolute threshold in the pipeline, applied to the band-passed envelope; it decides whether a burst opens and where its edges are. In automatic mode it follows a low percentile of the noise floor.
 - **Syllable nuclei**: relative criteria on the curve (high-percentile margin + valley depth + minimum peak distance); the nucleus count decides how many must be collected before emitting.
+- **Sustained hold (`mode: "hold"`)**: bypasses nucleus counting. Every 80 ms row compares a short pooled window with the command centroid; two matching rows open the hold, and it releases after ~0.4 s without a match. One hold is active at a time; while it is active other recognition output is suppressed. `hold_repeat_ms` can turn the hold into a repeat-press interval. The route exists automatically whenever at least one command uses `mode: "hold"`.
+- **Key HUD (optional)**: a separate Win32 layered window renders the key leases (held keys + the last key), never touching recognition. Click-through normally; the edit switch makes it draggable/resizable.
 - **Pronunciation templates**: each recording is encoded over its active region and averaged into a centroid; low recording levels do not get chopped up.
 - **Veto layer (off by default)**: VAD decides whether the sound is speech, the voiceprint gate whether it is the enrolled speaker; both are disabled automatically when their models are missing.
 
@@ -64,7 +69,7 @@ Modules are declared in groups at the top of `main.rs` and re-exported at the cr
 
 `<exe>/UserData/` contains `settings.json`, `commands.json`, `groups.json`, `command_recordings/` (encrypted), `recordings/` (session recordings, off by default), `logs/`, `embed_proto_v2.json`, `nuclei_templates_v2.json.enc`, and `embed_proto_v2.meta.json` (the template input fingerprint, which decides whether to rebuild on startup). Backups and migrations only need to copy this directory.
 
-Command fields: `enabled` / `phrase` / `key` / `mode` / `macro` + `macro_reentry` / `mutex` / `multi_nuclei`. The engine's command set is the intersection of the `embed_proto_v2.json` keys and the enabled commands; the syllable-nucleus templates are generated from `command_recordings/` and cached.
+Command fields: `enabled` / `phrase` / `key` / `mode` / `macro` + `macro_reentry` / `mutex` / `multi_nuclei` / `hold_repeat_ms`. The engine's command set is the intersection of the `embed_proto_v2.json` keys and the enabled commands; the syllable-nucleus templates are generated from `command_recordings/` and cached.
 
 ## Command-line tools
 
@@ -82,6 +87,11 @@ Command fields: `enabled` / `phrase` / `key` / `mode` / `macro` + `macro_reentry
 | `VIQ_V2_FRAME_MEAN_NORM=0/1` | Per-frame mean removal in the front end (rebuild templates afterwards) |
 | `VIQ_DIAG_IDENT=1` | Identity-layer best / second scores |
 | `VIQ_SV_GATE_THR` | Voiceprint-gate threshold |
+| `VIQ_HOLD_TRIGGER` / `VIQ_HOLD_RELEASE` | Hold-route open / release cosine thresholds |
+| `VIQ_HOLD_RELEASE_MS` / `VIQ_HOLD_MAX_S` | Hold silence hangover and maximum hold duration |
+| `VIQ_HOLD_WIN_ROWS` / `VIQ_HOLD_CONFIRM` | Hold rolling-window rows and confirmation rows |
+| `VIQ_HOLD_DEBUG=1` | Per-row hold cosine / gate diagnostics |
+| `VIQ_HUD_DEBUG=1` | HUD window/present diagnostics |
 | `VIQ_NO_ELEVATE=1` | Skip UAC (for testing) |
 
 ## Notes
