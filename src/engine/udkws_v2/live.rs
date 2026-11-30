@@ -412,11 +412,12 @@ impl LiveNuclei {
         });
     }
 
-    /// Feed every newly available envelope frame through the open burst's counter; returns the nuclei that emitted.
+    /// Feed every newly available envelope frame through the open burst's counter; returns nuclei
+    /// tagged with their originating burst so later phases cannot confuse a closed burst with a new one.
     /// Does not trim `env`, so the caller can recompute `env_base + env.len()` after this for the same value.
-    fn feed_burst_counter(&mut self) -> Vec<Nucleus> {
+    fn feed_burst_counter(&mut self) -> Vec<PendingNucleus> {
         let env_end = self.env_base + self.env.len();
-        let mut new_nuclei: Vec<Nucleus> = Vec::new();
+        let mut new_nuclei: Vec<PendingNucleus> = Vec::new();
         if let Some(bst) = self.burst.as_mut() {
             let lo = bst.a10.max(self.env_base);
             if bst.counted_upto < lo {
@@ -431,7 +432,11 @@ impl LiveNuclei {
                     / ((b - a + 1) as f64);
                 bst.counted_upto += 1;
                 bst.counter.feed(i, x);
-                new_nuclei.extend(bst.counter.emitted.drain(..));
+                let burst_seq = bst.seq;
+                new_nuclei.extend(bst.counter.emitted.drain(..).map(|n| PendingNucleus {
+                    peak_frame: n.frame,
+                    burst_seq,
+                }));
             }
             bst.n_nuclei += new_nuclei.len();
         }
@@ -445,7 +450,7 @@ impl LiveNuclei {
         p: &NucleiParams,
         single_durs: &mut Vec<f64>,
         final_flush: bool,
-    ) -> Vec<Nucleus> {
+    ) -> Vec<PendingNucleus> {
         let env_end = self.env_base + self.env.len();
         let any_open = self.runs.iter().any(|r| r.open.is_some());
         let burst_expired = self.burst.as_ref().map_or(false, |b| {
@@ -483,7 +488,16 @@ impl LiveNuclei {
         self.consumed_watermark = self.consumed_watermark.max(bst.counted_upto);
         self.sess_q = std::mem::take(&mut bst.counter.sess_q); // Quantiles move back, persisting across bursts
         bst.counter.close();
-        let flushed = bst.counter.emitted.drain(..).collect::<Vec<_>>();
+        let burst_seq = bst.seq;
+        let flushed = bst
+            .counter
+            .emitted
+            .drain(..)
+            .map(|n| PendingNucleus {
+                peak_frame: n.frame,
+                burst_seq,
+            })
+            .collect::<Vec<_>>();
         if bst.n_nuclei + flushed.len() == 1 && self.last_act_frame > bst.a10 {
             // Single-character plateau evidence (burst energy duration) -> rolling median (same source as the slow merge rule)
             single_durs.push((self.last_act_frame - bst.a10) as f64 * 0.01);
@@ -501,19 +515,10 @@ impl LiveNuclei {
         &mut self,
         inp: &LiveInputs<'_>,
         sink: &mut LiveSink<'_>,
-        new_nuclei: Vec<Nucleus>,
+        new_nuclei: Vec<PendingNucleus>,
         final_flush: bool,
     ) {
-        if !new_nuclei.is_empty() {
-            // Nuclei are queued with their burst sequence number (the grouping id; they belong to the current or just-closed burst).
-            // The peak height is dropped here: identity reads the encoder rows, not the envelope.
-            let bseq = self.burst_seq;
-            self.pending_ident
-                .extend(new_nuclei.into_iter().map(|n| PendingNucleus {
-                    peak_frame: n.frame,
-                    burst_seq: bseq,
-                }));
-        }
+        self.pending_ident.extend(new_nuclei);
         if !self.pending_ident.is_empty() {
             let rows_flushed = inp.st8.abs_len();
             let hb = inp.st8.head_base;
@@ -673,6 +678,63 @@ pub(super) fn push_diag_capped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::counter::Nucleus;
+
+    #[test]
+    fn counter_and_close_emissions_keep_their_burst_sequence() {
+        let mut live = LiveNuclei::new(1);
+        let mut counter = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        counter.start();
+        counter.emitted.push(Nucleus {
+            frame: 7,
+            height: -10.0,
+        });
+        live.burst = Some(LiveBurst {
+            counter,
+            a10: 0,
+            counted_upto: 0,
+            n_nuclei: 0,
+            seq: 41,
+        });
+        live.env = vec![-40.0; 3];
+        assert_eq!(
+            live.feed_burst_counter(),
+            vec![PendingNucleus {
+                peak_frame: 7,
+                burst_seq: 41,
+            }]
+        );
+
+        let mut counter = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        counter.start();
+        counter.emitted.push(Nucleus {
+            frame: 9,
+            height: -12.0,
+        });
+        live.burst = Some(LiveBurst {
+            counter,
+            a10: 0,
+            counted_upto: 0,
+            n_nuclei: 0,
+            seq: 42,
+        });
+        live.env = vec![-40.0; 50];
+        live.last_act_frame = 49;
+        let p = NucleiParams {
+            burst_max_frames: 10,
+            ..Default::default()
+        };
+        let mut single_durs = Vec::new();
+        assert_eq!(
+            live.close_burst_if_ready(&p, &mut single_durs, false),
+            vec![PendingNucleus {
+                peak_frame: 9,
+                burst_seq: 42,
+            }]
+        );
+        assert!(live.burst.is_none(), "timeout must close the burst");
+    }
+
     /// run_update: opening runs, closing holes, same-command merging and dropping short runs (the incremental regions_from_mask)
     #[test]
     fn run_update_open_close_merge() {
