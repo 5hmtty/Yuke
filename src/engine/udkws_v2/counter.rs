@@ -1,4 +1,5 @@
-use super::*;
+use super::kernels::percentile_sorted;
+use super::F1_SOS_300_900_16K;
 
 #[derive(Clone)]
 pub(super) struct SosForward {
@@ -113,6 +114,51 @@ struct Candidate {
     v_at_open: f64,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum AbsorbState {
+    Idle,
+    Active {
+        since: usize,
+        baseline: f64,
+        cluster_min: f64,
+    },
+}
+
+impl AbsorbState {
+    fn enter(&mut self, since: usize, baseline: f64, cluster_min: f64) {
+        *self = Self::Active {
+            since,
+            baseline,
+            cluster_min,
+        };
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    /// Update one in-band frame and report whether normal candidate processing may continue.
+    fn advance(&mut self, i: usize, x: f64, valley_db: f64, max_frames: usize) -> bool {
+        let Self::Active {
+            since,
+            baseline,
+            cluster_min,
+        } = self
+        else {
+            return true;
+        };
+        *cluster_min = (*cluster_min).min(x);
+        if *baseline - *cluster_min >= valley_db
+            || (max_frames > 0 && i - *since >= max_frames)
+        {
+            *self = Self::Idle;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Stall-release rule: a held nucleus is released after `frames` frames, and is superseded by a
 /// peak at least `sup_db` higher while the valley before it is shallower than `max_depth`.
 /// `frames == 0` means the rule is off (the whole option is None then).
@@ -137,11 +183,7 @@ pub(super) struct LiveCounter {
     hold_until: usize,
     cand: Option<Candidate>,
     vmin: f64,
-    absorbing: bool,
-    baseline: f64, // Absorb-domain baseline = height of the last emitted nucleus
-    cluster_min: f64,
-    /// Absorb-cluster entry frame (used by the 2-stall collection); None = not inside the absorb domain
-    absorbing_start: Option<usize>,
+    absorb: AbsorbState,
     /// Maximum duration of the absorb domain in frames (2; production overrides it from NucleiParams.absorb_max_frames, 0 = off)
     pub(super) absorb_max_frames: usize,
     last_emit: Option<Nucleus>,
@@ -173,10 +215,7 @@ impl LiveCounter {
             hold_until: 0,
             cand: None,
             vmin: 0.0,
-            absorbing: false,
-            baseline: 0.0,
-            cluster_min: f64::INFINITY,
-            absorbing_start: None,
+            absorb: AbsorbState::Idle,
             absorb_max_frames: 150,
             last_emit: None,
             v_since_emit: f64::INFINITY,
@@ -188,8 +227,7 @@ impl LiveCounter {
     pub(super) fn start(&mut self) {
         self.hist.clear();
         self.cand = None;
-        self.absorbing = false;
-        self.cluster_min = f64::INFINITY;
+        self.absorb = AbsorbState::Idle;
         self.last_emit = None;
         self.v_since_emit = f64::INFINITY;
         self.last_x = None;
@@ -222,8 +260,7 @@ impl LiveCounter {
             );
         }
         self.held = None;
-        self.absorbing = false;
-        self.cluster_min = f64::INFINITY;
+        self.absorb = AbsorbState::Idle;
     }
 
     /// Candidate confirmation (shared by the deep-valley, early and close paths): first the valley-snapshot depth check (tail ripples merge back into the previous nucleus),
@@ -285,27 +322,17 @@ impl LiveCounter {
                 self.vmin = self.vmin.min(x);
                 if cand.peak.height - self.vmin >= self.valley_db {
                     self.cand = None;
-                    self.absorbing = false;
-                    self.absorbing_start = None;
+                    self.absorb = AbsorbState::Idle;
                     self.confirm(cand, i, cand.peak.height - self.vmin);
                 }
             }
             return;
         }
-        if self.absorbing {
-            self.cluster_min = self.cluster_min.min(x);
-            if self.baseline - self.cluster_min >= self.valley_db {
-                self.absorbing = false; // The cluster closed; fall through to the normal logic below
-            } else if self.absorb_max_frames > 0
-                && self
-                    .absorbing_start
-                    .map_or(false, |a0| i - a0 >= self.absorb_max_frames)
-            {
-                self.absorbing = false;
-                self.absorbing_start = None;
-            } else {
-                return; // Absorb a shallow-valley peak of the same cluster (serial equivalent of the offline merge rule)
-            }
+        if !self
+            .absorb
+            .advance(i, x, self.valley_db, self.absorb_max_frames)
+        {
+            return; // Absorb a shallow-valley peak of the same cluster (serial equivalent of the offline merge rule)
         }
         match self.cand {
             Some(cand) => {
@@ -315,8 +342,7 @@ impl LiveCounter {
                     // Deep-valley confirmation of the previous peak (the pre-emission valley-snapshot check happens inside confirm)
                     let conf_depth = ch - self.vmin;
                     self.cand = None;
-                    self.absorbing = false;
-                    self.absorbing_start = None;
+                    self.absorb = AbsorbState::Idle;
                     if self.confirm(cand, i, conf_depth)
                         && i.abs_diff(ci) >= self.min_dist
                         && rising
@@ -337,10 +363,7 @@ impl LiveCounter {
                         );
                     }
                     if self.confirm(cand, i, conf_depth) {
-                        self.absorbing = true;
-                        self.absorbing_start = Some(i);
-                        self.baseline = ch;
-                        self.cluster_min = self.vmin;
+                        self.absorb.enter(i, ch, self.vmin);
                         self.cand = None;
                     } else {
                         self.cand = None;
@@ -385,7 +408,7 @@ impl LiveCounter {
                 n.frame,
                 n.height,
                 self.cand.map(|c| c.peak.frame),
-                self.absorbing
+                self.absorb.is_active()
             );
         }
         self.emitted.push(n);
@@ -413,6 +436,7 @@ impl LiveCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::kernels::{count_nuclei, percentile_linear};
     use super::super::test_support::synthetic_env;
     #[test]
     fn live_counter_absorb_timeout_releases_cluster() {

@@ -1,4 +1,15 @@
-use super::*;
+use super::align::St8Accum;
+use super::counter::{HoldRule, LIVE_Q_WINDOW_FRAMES, LiveCounter, RollingQuantile, SosForward};
+use super::hold::HoldState;
+use super::identity::{
+    Accepted, EmitCtx, NucJudged, StagedRun, flush_stage_run, pooled_cos, stage_append,
+    window_embedding,
+};
+use super::kernels::{median_of, round_half_even};
+use super::types::Route;
+use super::{
+    Engine, INVALID, NucleiMode, NucleiParams, NucleiTemplates, diag_ident_on, nuclei_diag_on,
+};
 
 impl Engine {
     /// Live causal advance (streaming + nuclei only): incremental plateau rows (curves, gating, floor and mask are all
@@ -85,12 +96,8 @@ pub(super) fn burst_start_causal(act: &[bool], from: usize, gap: usize) -> usize
     (a + silence).max(0) as usize
 }
 
-/// A nucleus queued for identity.
-///
-/// The counter emits `Nucleus { frame, height }`, but identity is computed from the encoder rows, so
-/// the height is dropped here on purpose: it is a valley-depth input for counting, not something the
-/// identity stage could use. (It used to be carried along as an unused tuple slot, which made the
-/// queue look like it decided something with it.)
+/// A nucleus queued for identity. The counter's peak height is dropped at this boundary because
+/// identity uses encoder rows, not envelope amplitude.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct PendingNucleus {
     /// Envelope peak frame in 10 ms units -- the identity window is centred here
@@ -132,8 +139,6 @@ pub(super) fn run_update(r: &mut RunState, g: usize, mask: bool, max_hole: usize
     }
 }
 
-/// Frame-level sustained-hold matcher (parrot-style: no segmentation, no peaks).
-
 /// Read-only inputs of one live advance (parameters, templates, rows, activity and command names).
 /// `st8` is `&` on purpose: `finish()`/`trim_head()` only run outside this borrow.
 struct LiveInputs<'a> {
@@ -145,7 +150,7 @@ struct LiveInputs<'a> {
     cmds: &'a [String],
 }
 
-/// Floor update coefficients, derived once per advance (the former `a_up` / `a_dn` locals).
+/// Floor update coefficients, derived once per advance.
 #[derive(Clone, Copy)]
 struct FloorCoef {
     a_up: f64,
@@ -189,10 +194,9 @@ pub(super) struct LiveNuclei {
     /// Emitted nuclei awaiting identity, judged in order once their window tail is flushed.
     pub(super) pending_ident: Vec<PendingNucleus>,
     pub(super) burst_seq: u64, // Opened-burst counter (the grouping id used by pending_ident and stage)
-    // Live staging for the grouped path: (burst_seq, judged nuclei of that burst). The list is always a single
-    // same-command run (guaranteed by moments a/b in stage_append); once the burst is closed and judged, advance_nuclei_live
-    // checks for emission at the end. None = no unemitted staging.
-    stage: Option<(u64, Vec<NucJudged>)>,
+    // Live staging for the grouped path. The list is always a single same-command run; once the
+    // burst is closed and judged, advance_nuclei_live checks it for emission. None = no unemitted staging.
+    stage: Option<StagedRun>,
     diag: Vec<(usize, usize, usize, f64)>, // (peak frame, emit frame, cmd_idx, cos)
     routes: Vec<Route>,
     pub(super) hold: HoldState,
@@ -627,17 +631,20 @@ impl LiveNuclei {
     /// and all its nuclei are judged (pending_ident preserves order) -> emit the remainder, including the last group.
     fn flush_closed_stage(&mut self, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>) {
         let stage_closed_all_judged = match &self.stage {
-            Some((sid, list)) => {
-                !list.is_empty()
-                    && self.burst.as_ref().map(|b| b.seq) != Some(*sid)
-                    && !self.pending_ident.iter().any(|p| p.burst_seq == *sid)
+            Some(run) => {
+                !run.nuclei.is_empty()
+                    && self.burst.as_ref().map(|b| b.seq) != Some(run.burst_seq)
+                    && !self
+                        .pending_ident
+                        .iter()
+                        .any(|p| p.burst_seq == run.burst_seq)
             }
             None => false,
         };
         if !stage_closed_all_judged {
             return;
         }
-        if let Some((_, list)) = self.stage.take() {
+        if let Some(run) = self.stage.take() {
             let emit_ctx = EmitCtx {
                 templates: &inp.templates.per_cmd,
                 min_conf: inp.p.min_conf,
@@ -647,7 +654,7 @@ impl LiveNuclei {
             };
             flush_stage_run(
                 &emit_ctx,
-                &list,
+                &run.nuclei,
                 &mut *sink.accepted,
                 inp.p.refr_pf,
                 &mut *sink.refr_until_pf,

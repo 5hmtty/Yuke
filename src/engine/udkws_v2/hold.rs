@@ -1,4 +1,4 @@
-use super::*;
+use super::INVALID;
 
 #[derive(Clone, Debug)]
 pub(super) struct HoldParams {
@@ -67,6 +67,7 @@ pub(super) struct HoldEdge {
     pub(super) reason: &'static str,
 }
 
+/// Frame-level sustained-hold matcher (no segmentation or peak counting).
 pub(super) struct HoldState {
     pub(super) p: HoldParams,
     tracks: Vec<HoldTrack>,

@@ -9,7 +9,7 @@
 //! - `proto_io.rs`  -- `embed_proto_v2.json` ({cmd:{}}), which only records *which* commands have a template
 //! - `nuclei_cache.rs` (parent module) -- persists the templates so startup skips re-encoding
 
-use crate::features::{MEL_BINS, TARGET_SAMPLE_RATE, resample_linear};
+use crate::features::MEL_BINS;
 use anyhow::Context;
 use ndarray::{Array, Array1, Array2, IxDyn};
 use std::collections::HashMap;
@@ -30,28 +30,18 @@ mod test_support;
 mod types;
 
 use align::St8Accum;
-use counter::{HoldRule, LIVE_Q_WINDOW_FRAMES, LiveCounter, Nucleus, RollingQuantile, SosForward};
 use front::FrontEnd;
-use hold::HoldState;
-use identity::{
-    Accepted, EmitCtx, NucJudged, emit_word_instance, flush_stage_run, pooled_cos, stage_append,
-    window_embedding,
-};
-use kernels::{
-    act_flags_10ms_adaptive, act_flags_10ms_rel, act_gate_step, active_range_secs, count_nuclei,
-    energy_db_env, l2_normalize, median_of, percentile_sorted, round_half_even, sos_filt_filt,
-};
-#[cfg(test)]
-use kernels::percentile_linear;
-use live::{LiveNuclei, trim_act_head};
+use identity::Accepted;
+use kernels::{act_gate_step, round_half_even};
+use live::LiveNuclei;
 /// Template marker I/O (re-exported: `main`/`ui` call the generation entry points, `nuclei_cache` and
-/// `proto_meta` the atomic writer, `nuclei_cache` the filename classifier).
+/// `proto_meta` the atomic writer).
 pub use proto_io::{gen_embed_proto, gen_embed_proto_single, remove_embed_proto_entry};
-pub(crate) use proto_io::{classify_recording, write_json_atomic_v2};
-/// Template construction + the per-command template types (re-exported: `nuclei_cache` and the
+pub(crate) use proto_io::write_json_atomic_v2;
+/// Template construction, recording classification and per-command types (re-exported: `nuclei_cache` and the
 /// submodules reach them through this module, which is also `crate::udkws_v2::CommandTemplate`).
 pub(crate) use templates::{
-    CmdSeqTemplate, CommandTemplate, build_nuclei_template_for_cmd, build_nuclei_templates,
+    CmdSeqTemplate, CommandTemplate, build_nuclei_template_for_cmd, classify_recording,
 };
 #[cfg(test)]
 use live::push_diag_capped;
@@ -304,7 +294,7 @@ impl Encoder256 {
             chunk_frames,
             out_dim: 0,
             src_path: src.to_path_buf(),
-            // Structural key = the decrypted content (not the file bytes of src) -- see the field comment
+            // Structural key = the decrypted content, not the source file bytes.
             src_md5: crate::nuclei_cache::md5_hex(raw),
         };
         // Self-check with one all-zero feature block to determine the output shape [1, rows, out_dim]
@@ -841,13 +831,13 @@ impl Engine {
     /// Drain ready triggers (ascending by t)
     pub fn take_ready(&mut self) -> Vec<Trigger> {
         let mut out = Vec::new();
-        for &(s, t, c, st, en) in &self.accepted[self.emitted..] {
+        for a in &self.accepted[self.emitted..] {
             out.push(Trigger {
-                start_sec: st,
-                end_sec: en,
-                cmd: self.cmds[c].clone(),
-                score: s,
-                t,
+                start_sec: a.start_sec,
+                end_sec: a.end_sec,
+                cmd: self.cmds[a.cmd].clone(),
+                score: a.score,
+                t: a.peak_frame,
             });
         }
         self.emitted = self.accepted.len();

@@ -1,4 +1,4 @@
-use super::*;
+use super::{ACT_GATE_HYST_DB, EngineParams, F1_SOS_300_900_16K};
 
 pub(super) fn act_gate_step(nf: &mut Option<f64>, db: f64, p: &EngineParams) -> f64 {
     if p.act_gate_fixed {

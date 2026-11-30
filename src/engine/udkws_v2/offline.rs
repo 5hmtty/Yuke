@@ -1,4 +1,9 @@
-use super::*;
+use super::identity::{Accepted, NucJudged, emit_word_instance, pooled_cos, window_embedding};
+use super::kernels::{
+    count_nuclei, energy_db_env, median_of, round_half_even, sos_filt_filt,
+};
+use super::{Engine, INVALID, NucleiMode, nuclei_diag_on};
+use anyhow::Context;
 
 impl Engine {
     /// Syllable-nucleus counting, final form: 80 ms plateau -> energy burst -> per-nucleus F1 envelope counting + per-nucleus identity -> trigger.
@@ -220,7 +225,7 @@ impl Engine {
                     diag,
                     &cmds[cmd],
                 ) {
-                    let pf = a.1;
+                    let pf = a.peak_frame;
                     if pf >= nuc.refr_until_pf {
                         nuc.refr_until_pf = pf + nuc.p.refr_pf;
                         accepted.push(a);
@@ -229,7 +234,7 @@ impl Engine {
                     }
                 }
                 for a in &accepted[before..] {
-                    seq_dbg.push(cmds[a.2].as_str().chars().next().unwrap_or('?'));
+                    seq_dbg.push(cmds[a.cmd].as_str().chars().next().unwrap_or('?'));
                 }
                 k = j + 1;
             }

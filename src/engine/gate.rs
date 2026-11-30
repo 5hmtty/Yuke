@@ -358,7 +358,7 @@ impl MacroGate {
             .any(|i| i.cmd == cmd && i.running.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// Reclaims finished instances so the cap counts live threads only.
+    /// Reclaims finished instances so the cap counts tracked, non-cancelled macros.
     fn prune(&mut self) {
         self.instances
             .retain(|i| i.running.load(std::sync::atomic::Ordering::Relaxed));
@@ -1982,6 +1982,29 @@ mod tests {
             0,
             "a full cancel must reset the active count to zero"
         );
+    }
+
+    #[test]
+    fn macro_cancel_immediately_releases_concurrency_capacity() {
+        let mut gate = MacroGate::new();
+        gate.instances = (0..MACRO_MAX_CONCURRENT)
+            .map(|i| MacroInstance::new(&format!("cmd-{i}")))
+            .collect();
+        assert!(matches!(
+            gate.decide("next", Reentry::Concurrent),
+            MacroRun::RejectedCap
+        ));
+
+        gate.cancel("cmd-0");
+
+        assert_eq!(gate.active(), MACRO_MAX_CONCURRENT - 1);
+        assert!(matches!(
+            gate.decide("next", Reentry::Concurrent),
+            MacroRun::Allowed { interrupted: false }
+        ));
+        let notices = gate.drain_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, MacroNoticeKind::Cap);
     }
 
     #[test]

@@ -83,8 +83,8 @@ impl St8Accum {
 
 #[cfg(test)]
 mod tests {
+    use super::super::identity::pooled_cos;
     use super::*;
-    use super::super::*;
     /// St8Accum: later blocks overwrite the same group (higher k wins), groups with 8(g+1) > end are dropped, and flushing goes in ascending g
     #[test]
     fn st8_accum_dedup_keeps_latest_chunk() {

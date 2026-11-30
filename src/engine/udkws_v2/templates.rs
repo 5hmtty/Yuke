@@ -7,7 +7,28 @@
 //! The read side (identity matching against those centroids) lives in `identity.rs`; the runtime
 //! container is `NucleiTemplates` in the parent module; persistence is `nuclei_cache` / `proto_io`.
 
-use super::*;
+use super::kernels::{
+    act_flags_10ms_adaptive, act_flags_10ms_rel, active_range_secs, count_nuclei, energy_db_env,
+    l2_normalize, median_of, sos_filt_filt,
+};
+use super::{Encoder256, EngineParams, NucleiParams, log_mel_amp_fbank};
+use crate::features::{MEL_BINS, TARGET_SAMPLE_RATE, resample_linear};
+use anyhow::Context;
+use ndarray::Array2;
+
+pub(crate) fn classify_recording(fname: &str, ids: &[String]) -> String {
+    let mut best: Option<&str> = None;
+    for id in ids {
+        let pref = format!("{id}_");
+        if fname.starts_with(&pref) && best.is_none_or(|b| id.len() > b.len()) {
+            best = Some(id);
+        }
+    }
+    match best {
+        Some(id) => id.to_string(),
+        None => fname.split('_').next().unwrap_or("").to_string(),
+    }
+}
 
 /// 80 ms grid row accumulator for run_stream8: dedupe by frame group of 8 and keep the row from the latest chunk (fullest context).
 /// Equivalent to v1's "audio queue + model output queue": model rows are keyed by **audio group number g**, not by
@@ -228,7 +249,6 @@ pub(crate) fn build_nuclei_template_for_cmd(
     Ok(CommandTemplate {
         centroid: mean,
         med_rows: median_of(&rec_cnt).unwrap_or(4.0).max(3.0),
-        // The builder clears seq_recs when exp_nuclei < 2, so "empty" is the only "no sequence" case
         seq: (!seq_recs.is_empty()).then(|| CmdSeqTemplate {
             recs: seq_recs,
             n: exp_nuclei,

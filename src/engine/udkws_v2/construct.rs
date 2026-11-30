@@ -1,9 +1,13 @@
 //! Engine construction: template marker -> command set -> nucleus templates -> `NucleiState`.
-//!
-//! Split out of `Engine::from_model_dir_with`, which was one 160-line function mixing file IO, encoder
-//! loading, command selection, two template policies and state assembly.
 
-use super::*;
+use super::align::St8Accum;
+use super::live::LiveNuclei;
+use super::templates::CommandTemplate;
+use super::{
+    Encoder256, EngineParams, NucleiMode, NucleiParams, NucleiState, NucleiTemplates,
+};
+use anyhow::Context;
+use std::collections::HashMap;
 
 /// `embed_proto_v2.json`: which commands have a built template. The acoustic templates themselves live
 /// in `nuclei_cache`; this file only records keys.
@@ -136,17 +140,9 @@ pub(super) fn build_nuclei_state(
     Ok(Some(state))
 }
 
-/// Template policy, applied in place: turn the template's own numbers into what the engine runs with.
-///
-/// * a sequence template makes the median nucleus count per recording authoritative -- it is closer to real
-///   segmentation than the phrase -- floored by the phrase syllable count;
-/// * a template without a sequence keeps its own count; zero nuclei falls back to the phrase;
-/// * `multi_nuclei = false` forces one nucleus and drops the sequence template;
-/// * a single-syllable phrase (cap < 2) never uses sequence mode.
-///
-/// In place because the two answers (how many nuclei, which sequence) turn on the same question: a command
-/// expected to be multi-nucleus but without a sequence template is an inconsistent state, and the cache
-/// validity rules have to re-check it on every start.
+/// Fast live speech can produce fewer nuclei than the recorded template.
+/// Apply the phrase cap and explicit override to expected nuclei and sequence availability;
+/// disabling multi-nuclei forces one nucleus so the first match can emit without waiting for burst close.
 pub(super) fn plan_templates(
     per_cmd: &mut [CommandTemplate],
     phrase_cap: &[usize],
@@ -169,6 +165,7 @@ pub(super) fn plan_templates(
 
 #[cfg(test)]
 mod tests {
+    use super::super::templates::CmdSeqTemplate;
     use super::*;
 
     fn marker(names: &[&str]) -> TemplateMarker {

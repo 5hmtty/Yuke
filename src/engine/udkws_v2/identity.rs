@@ -7,16 +7,32 @@
 //! - **Emission**: the grouped fallback and the staging protocol that lets the live path emit
 //!   groups before the burst is closed (count-equivalent to replay's full grouping).
 
-use super::*;
+use super::kernels::l2_normalize;
+use super::{CmdSeqTemplate, CommandTemplate};
 
-/// Accepted candidates (including report-segment time; sec is snapshotted on acceptance so row trimming cannot invalidate it)
-pub(super) type Accepted = (f64, usize, usize, f32, f32);
+/// One accepted word instance (including report-segment time; sec is snapshotted on acceptance so row trimming cannot invalidate it)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Accepted {
+    pub(super) score: f64,
+    pub(super) peak_frame: usize,
+    pub(super) cmd: usize,
+    pub(super) start_sec: f32,
+    pub(super) end_sec: f32,
+}
+
+/// The unemitted tail of one burst: always a single same-command run.
+#[derive(Debug)]
+pub(super) struct StagedRun {
+    pub(super) burst_seq: u64,
+    pub(super) nuclei: Vec<NucJudged>,
+}
 
 /// Judged identity of one syllable nucleus. With sequence templates there is also emb = the L2-normalized mean embedding of the
 /// identity window (same row-mean as pooled_cos), used for word-instance sequence scoring (shared by replay finish_nuclei and live staging).
+#[derive(Debug)]
 pub(super) struct NucJudged {
     pub(super) pf: usize, // Peak frame (absolute frame number on the 10 ms grid)
-    pub(super) cmd: usize, // Command chosen by identity scoring (index into cents/cmds)
+    pub(super) cmd: usize, // Command chosen by identity scoring (index into cmds/templates)
     pub(super) score: f64, // Identity-window pooled_cos (already above min_conf)
     pub(super) start: f32, // Report segment start (τ−0.04)
     pub(super) end: f32,   // Report segment end (τ+0.04)
@@ -245,7 +261,13 @@ pub(super) fn merge_run_groups(run: &[NucJudged], cap: usize) -> Vec<Accepted> {
         let best = run[start..end]
             .iter()
             .fold(f64::NEG_INFINITY, |acc, n| acc.max(n.score));
-        out.push((best, run[start].pf, cmd, run[start].start, run[end - 1].end));
+        out.push(Accepted {
+            score: best,
+            peak_frame: run[start].pf,
+            cmd,
+            start_sec: run[start].start,
+            end_sec: run[end - 1].end,
+        });
         start = end;
     }
     out
@@ -298,13 +320,13 @@ pub(super) fn emit_word_instance(
                 );
             }
             if sc.score >= min_conf {
-                return vec![(
-                    sc.score,
-                    run[0].pf,
-                    run[0].cmd,
-                    run[0].start,
-                    run[run.len() - 1].end,
-                )];
+                return vec![Accepted {
+                    score: sc.score,
+                    peak_frame: run[0].pf,
+                    cmd: run[0].cmd,
+                    start_sec: run[0].start,
+                    end_sec: run[run.len() - 1].end,
+                }];
             }
             if diag {
                 eprintln!(
@@ -345,7 +367,7 @@ pub(super) fn flush_stage_run(
         ctx.diag,
         ctx.cmds.get(cmd).map(String::as_str).unwrap_or("?"),
     ) {
-        let pf = a.1;
+        let pf = a.peak_frame;
         if pf >= *refr_until_pf {
             *refr_until_pf = pf + refr_pf;
             accepted.push(a);
@@ -354,7 +376,7 @@ pub(super) fn flush_stage_run(
             if ctx.diag {
                 eprintln!(
                     "[nlive-refr] pf={pf} cmd={} swallowed within watermark {}",
-                    ctx.cmds.get(a.2).map(String::as_str).unwrap_or("?"),
+                    ctx.cmds.get(a.cmd).map(String::as_str).unwrap_or("?"),
                     *refr_until_pf
                 );
             }
@@ -372,27 +394,24 @@ pub(super) fn flush_stage_run(
 /// single-nucleus or single-character command with exp=1 every nucleus fires immediately, matching the old per-nucleus behaviour.
 pub(super) fn stage_append(
     ctx: &EmitCtx,
-    stage: &mut Option<(u64, Vec<NucJudged>)>,
+    stage: &mut Option<StagedRun>,
     bseq: u64,
     n: NucJudged,
     accepted: &mut Vec<Accepted>,
     refr_pf: usize,
     refr_until_pf: &mut usize,
 ) {
-    let list = match stage {
-        Some((sid, list)) if *sid == bseq => list,
-        Some((sid, list)) => {
-            // First nucleus of a new burst arrives: the old burst's leftovers must already be judged (pending_ident preserves order) -> evaluate and emit
-            flush_stage_run(ctx, list, accepted, refr_pf, refr_until_pf);
-            *sid = bseq;
-            list.clear();
-            list
-        }
-        None => {
-            *stage = Some((bseq, Vec::new()));
-            &mut stage.as_mut().unwrap().1
-        }
-    };
+    let run = stage.get_or_insert_with(|| StagedRun {
+        burst_seq: bseq,
+        nuclei: Vec::new(),
+    });
+    if run.burst_seq != bseq {
+        // The old burst's leftovers are already judged because pending_ident preserves order.
+        flush_stage_run(ctx, &run.nuclei, accepted, refr_pf, refr_until_pf);
+        run.burst_seq = bseq;
+        run.nuclei.clear();
+    }
+    let list = &mut run.nuclei;
     if !list.is_empty() && list.last().map(|x| x.cmd) != Some(n.cmd) {
         // a) command switch: the previous run is cut off -> evaluate and emit immediately
         let taken = std::mem::take(list);
@@ -416,7 +435,7 @@ mod tests {
         // Adjacent same-command [c,c] with cap=2 -> one entry: score = max, t/start = first nucleus, end = last nucleus
         let out = merge_burst_groups(&[nuc(30, 0, 0.51), nuc(62, 0, 0.72)], &[2]);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0], (0.72, 30, 0, 0.26, 0.66));
+        assert_eq!(out[0], accepted(0.72, 30, 0, 0.26, 0.66));
     }
 
     #[test]
@@ -424,9 +443,9 @@ mod tests {
         let nucs = [nuc(30, 0, 0.7), nuc(90, 1, 0.6), nuc(150, 0, 0.5)];
         let out = merge_burst_groups(&nucs, &[4, 4]);
         assert_eq!(out.len(), 3);
-        assert_eq!(out[0].2, 0);
-        assert_eq!(out[1].2, 1);
-        assert_eq!(out[2].2, 0);
+        assert_eq!(out[0].cmd, 0);
+        assert_eq!(out[1].cmd, 1);
+        assert_eq!(out[2].cmd, 0);
     }
 
     #[test]
@@ -443,15 +462,15 @@ mod tests {
         ];
         let out = merge_burst_groups(&nucs, &[2, 4]);
         assert_eq!(out.len(), 3);
-        assert_eq!(out[0], (0.65, 10, 1, 0.06, 0.74));
-        assert_eq!(out[1].1, 200);
-        assert_eq!(out[2].1, 240);
+        assert_eq!(out[0], accepted(0.65, 10, 1, 0.06, 0.74));
+        assert_eq!(out[1].peak_frame, 200);
+        assert_eq!(out[2].peak_frame, 240);
     }
 
     #[test]
     fn stage_append_matches_offline_grouping() {
         // Live staging grouping is count-equivalent to offline full grouping: [c0,c0,c1,c1,c0] with cap=[2,4] -> 3 triggers
-        let mut stage: Option<(u64, Vec<NucJudged>)> = None;
+        let mut stage: Option<StagedRun> = None;
         let mut acc: Vec<Accepted> = Vec::new();
         let mut refr = 0usize;
         let tpls = [tpl(2, None), tpl(4, None)];
@@ -468,21 +487,21 @@ mod tests {
         }
         // The last group [c0] has not reached its cap and the burst is still open -> staging is kept
         assert_eq!(acc.len(), 2);
-        assert_eq!(acc[0], (0.7, 30, 0, 0.26, 0.64));
-        assert_eq!(acc[1], (0.65, 90, 1, 0.86, 1.24));
+        assert_eq!(acc[0], accepted(0.7, 30, 0, 0.26, 0.64));
+        assert_eq!(acc[1], accepted(0.65, 90, 1, 0.86, 1.24));
         // Burst closed and everything judged -> the last group emits
-        if let Some((_, list)) = &mut stage {
-            let l = std::mem::take(list);
+        if let Some(run) = &mut stage {
+            let l = std::mem::take(&mut run.nuclei);
             flush_stage_run(&c, &l, &mut acc, 0, &mut refr);
         }
         assert_eq!(acc.len(), 3);
-        assert_eq!(acc[2], (0.55, 150, 0, 1.46, 1.54));
+        assert_eq!(acc[2], accepted(0.55, 150, 0, 1.46, 1.54));
     }
 
     #[test]
     fn stage_append_new_burst_flushes_residual() {
         // First nucleus of a new burst arrives: every leftover of the old burst (closed, last group under cap) emits
-        let mut stage: Option<(u64, Vec<NucJudged>)> = None;
+        let mut stage: Option<StagedRun> = None;
         let mut acc: Vec<Accepted> = Vec::new();
         let mut refr = 0usize;
         let tpls = [tpl(2, None)];
@@ -491,14 +510,14 @@ mod tests {
         assert_eq!(acc.len(), 0); // Under the cap, keep it staged
         stage_append(&c, &mut stage, 2, nuc(200, 0, 0.7), &mut acc, 0, &mut refr);
         assert_eq!(acc.len(), 1); // The old burst's leftover emits one entry; the new burst stays staged under the cap
-        assert_eq!(acc[0], (0.6, 30, 0, 0.26, 0.34));
+        assert_eq!(acc[0], accepted(0.6, 30, 0, 0.26, 0.34));
         // The new burst closes -> the held single-nucleus group emits
-        if let Some((_, list)) = &mut stage {
-            let l = std::mem::take(list);
+        if let Some(run) = &mut stage {
+            let l = std::mem::take(&mut run.nuclei);
             flush_stage_run(&c, &l, &mut acc, 0, &mut refr);
         }
         assert_eq!(acc.len(), 2);
-        assert_eq!(acc[1], (0.7, 200, 0, 1.96, 2.04));
+        assert_eq!(acc[1], accepted(0.7, 200, 0, 1.96, 2.04));
     }
 
     #[test]
@@ -506,7 +525,7 @@ mod tests {
         // Echo chain within a burst: pf100 really fires -> watermark 157; echo pf150 < 157 -> swallowed, watermark extends to 207
         // (the suppression chain -- a swallowed echo also extends the window); echo pf160 < 207 -> swallowed, extends to 217;
         // a legitimate follow-up at pf300 >= 217 -> fires.
-        let mut stage: Option<(u64, Vec<NucJudged>)> = None;
+        let mut stage: Option<StagedRun> = None;
         let mut acc: Vec<Accepted> = Vec::new();
         let mut refr = 0usize;
         let tpls = [tpl(1, None)];
@@ -520,8 +539,8 @@ mod tests {
             stage_append(&c, &mut stage, 1, n, &mut acc, 57, &mut refr);
         }
         assert_eq!(acc.len(), 2, "both echo nuclei must be swallowed: {acc:?}");
-        assert_eq!(acc[0].1, 100);
-        assert_eq!(acc[1].1, 300);
+        assert_eq!(acc[0].peak_frame, 100);
+        assert_eq!(acc[1].peak_frame, 300);
         assert_eq!(refr, 357);
     }
 
@@ -529,7 +548,7 @@ mod tests {
     fn refr_persists_across_bursts() {
         // Across bursts: burst1 really fires at pf100 (watermark 157); burst2's first nucleus pf150 is an echo ->
         // the leftovers flush but must still clear the watermark -> swallowed (reopening a burst is not a back door); burst3 pf400 -> fires.
-        let mut stage: Option<(u64, Vec<NucJudged>)> = None;
+        let mut stage: Option<StagedRun> = None;
         let mut acc: Vec<Accepted> = Vec::new();
         let mut refr = 0usize;
         let tpls = [tpl(1, None)];
@@ -544,14 +563,14 @@ mod tests {
         );
         stage_append(&c, &mut stage, 3, nuc(400, 0, 0.7), &mut acc, 57, &mut refr);
         assert_eq!(acc.len(), 2);
-        assert_eq!(acc[1].1, 400);
+        assert_eq!(acc[1].peak_frame, 400);
     }
 
     #[test]
     fn refr_does_not_clip_exp2_word_instances() {
         // exp=2 command: a legitimate sequence with a 0.30 s nucleus gap merges into a single emission at the word-instance layer (recording the first nucleus's pf);
         // two utterances whose first nuclei are 1.7 s apart (> 0.57 s) -> both fire -- the case nucleus-level suppression would kill.
-        let mut stage: Option<(u64, Vec<NucJudged>)> = None;
+        let mut stage: Option<StagedRun> = None;
         let mut acc: Vec<Accepted> = Vec::new();
         let mut refr = 0usize;
         let tpls = [tpl(2, None)];
@@ -569,7 +588,7 @@ mod tests {
             2,
             "both word instances of the exp=2 command must emit: {acc:?}"
         );
-        assert_eq!((acc[0].1, acc[1].1), (100, 270));
+        assert_eq!((acc[0].peak_frame, acc[1].peak_frame), (100, 270));
     }
 
     #[test]
@@ -644,16 +663,16 @@ mod tests {
         let run = vec![emb_nuc(30, 0, 0.5, &[0]), emb_nuc(62, 0, 0.7, &[1])];
         let out = emit_word_instance(&run, Some(&seq), 2, 0.45, false, false, "cmdX");
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0], (1.0, 30, 0, 0.26, 0.66));
+        assert_eq!(out[0], accepted(1.0, 30, 0, 0.26, 0.66));
         // The run is orthogonal to the template -> below threshold -> falls back to grouping (cap=2 merges into one entry, score = group max)
         let run_bad = vec![emb_nuc(30, 0, 0.5, &[2]), emb_nuc(62, 0, 0.7, &[3])];
         let out2 = emit_word_instance(&run_bad, Some(&seq), 2, 0.45, false, false, "cmdX");
         assert_eq!(out2.len(), 1);
-        assert_eq!(out2[0], (0.7, 30, 0, 0.26, 0.66));
+        assert_eq!(out2[0], accepted(0.7, 30, 0, 0.26, 0.66));
         // No template -> pure A-grouping (single-character semantics)
         let out3 = emit_word_instance(&run, None, 2, 0.45, false, false, "cmdX");
         assert_eq!(out3.len(), 1);
-        assert_eq!(out3[0], (0.7, 30, 0, 0.26, 0.66));
+        assert_eq!(out3[0], accepted(0.7, 30, 0, 0.26, 0.66));
     }
 
     #[test]
@@ -674,7 +693,11 @@ mod tests {
             1,
             "a fragmented nucleus aligned by DTW must emit on one vote"
         );
-        assert_eq!(out[0], (out[0].0, 30, 0, 0.26, 0.94));
+        assert!(out[0].score >= 0.45);
+        assert_eq!(out[0].peak_frame, 30);
+        assert_eq!(out[0].cmd, 0);
+        assert_eq!(out[0].start_sec, 0.26);
+        assert_eq!(out[0].end_sec, 0.94);
     }
 
     /// pooled_cos: a parallel centroid gives 1, an orthogonal one gives 0 (cs holds row prefix sums)
@@ -705,6 +728,16 @@ mod tests {
             (pooled_cos(&cs, 99, 100, &[1.0, 0.0]) + 1.0).abs() < 1e-12,
             "empty window -> -1"
         );
+    }
+
+    fn accepted(score: f64, peak_frame: usize, cmd: usize, start_sec: f32, end_sec: f32) -> Accepted {
+        Accepted {
+            score,
+            peak_frame,
+            cmd,
+            start_sec,
+            end_sec,
+        }
     }
 
     /// Convenience constructor: (peak frame, cmd, score); start/end are synthesised as peak ±0.04; emb = a zero vector

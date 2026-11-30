@@ -6,7 +6,11 @@
 //! * `act_frames` — 10 ms activity flags (100 Hz), consumed by the plateau gating in `live.rs`;
 //! * `mel` — 25 ms / 10 ms hop amplitude frames, consumed by the encoder pump (one block per hop 8).
 
-use super::*;
+use super::align::St8Accum;
+use super::kernels::act_gate_step;
+use super::live::trim_act_head;
+use super::{Encoder256, EngineParams, MEL_BINS, v2_amp_frame};
+use ndarray::Array2;
 
 /// Sample -> activity/mel -> encoder pipeline.
 ///

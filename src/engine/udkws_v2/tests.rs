@@ -1,6 +1,6 @@
 //! Engine-level tests: construction, mode dispatch, golden live traces and encoder resolution.
 
-use super::live::PendingNucleus;
+use super::live::{PendingNucleus, trim_act_head};
 use super::*;
 
 /// The repository's v2 encoder (tests only; release binaries never embed local paths).
@@ -220,6 +220,16 @@ fn live_golden_env(segments: &[(usize, f64)]) -> Vec<f64> {
     v
 }
 
+fn live_golden_single_env() -> Vec<f64> {
+    live_golden_env(&[
+        (35, -62.0),
+        (110, -35.0),
+        (16, -29.0),
+        (20, -35.0),
+        (79, -62.0),
+    ])
+}
+
 fn live_ref(eng: &Engine) -> &LiveNuclei {
     match &eng.nuc.as_ref().expect("nuclei state").mode {
         NucleiMode::Live(l) => l,
@@ -364,13 +374,7 @@ fn live_golden_single_nucleus_exact_accepted() {
     // Smoothed counter values: rise at ~0.35 s, peak plateau -29 dB at 1.45-1.60 s,
     // fall at 1.61 s. With hold_frames = 25 the early confirmation (2.4 dB deep) is held
     // for 25 frames and released at frame 185 -> peak frame 147 is emitted.
-    let env = live_golden_env(&[
-        (35, -62.0),
-        (110, -35.0),
-        (16, -29.0),
-        (20, -35.0),
-        (79, -62.0),
-    ]);
+    let env = live_golden_single_env();
     live_golden_seed(&mut eng, &env);
 
     // First advance: rows 0-15 only. The burst opens (a10 = 32) and the counter emits the nucleus,
@@ -397,11 +401,11 @@ fn live_golden_single_nucleus_exact_accepted() {
     assert!(live_ref(&eng).pending_ident.is_empty());
     assert!(live_ref(&eng).burst.is_none(), "the burst must be closed");
     assert_eq!(eng.accepted.len(), 1, "accepted={:?}", eng.accepted);
-    let (score, pf, cmd, start, end) = eng.accepted[0];
-    assert_eq!((pf, cmd), (147, 0), "peak frame and command index");
-    assert!((score - 0.85).abs() < 1e-4, "identity score={score}");
-    assert!((start - 1.43f32).abs() < 1e-5, "start={start}");
-    assert!((end - 1.51f32).abs() < 1e-5, "end={end}");
+    let a = &eng.accepted[0];
+    assert_eq!((a.peak_frame, a.cmd), (147, 0), "peak frame and command index");
+    assert!((a.score - 0.85).abs() < 1e-4, "identity score={}", a.score);
+    assert!((a.start_sec - 1.43f32).abs() < 1e-5, "start={}", a.start_sec);
+    assert!((a.end_sec - 1.51f32).abs() < 1e-5, "end={}", a.end_sec);
     assert_eq!(eng.rejected, 0);
     {
         let nuc = eng.nuc.as_ref().expect("nuclei state");
@@ -420,6 +424,37 @@ fn live_golden_single_nucleus_exact_accepted() {
     assert_eq!(ready[0].cmd, "tap");
     assert_eq!(ready[0].t, 147);
     assert!((ready[0].score - 0.85).abs() < 1e-4);
+}
+
+#[test]
+fn live_under_cap_burst_close_flushes_last_group() {
+    let mut eng = live_golden_engine(3, 0);
+    live_golden_seed(&mut eng, &live_golden_single_env());
+    eng.advance_nuclei_live(false);
+    assert!(eng.accepted.is_empty(), "one nucleus is still below the cap");
+    assert!(live_ref(&eng).burst.is_some());
+
+    live_golden_flush_rows(&mut eng);
+    eng.advance_nuclei_live(false);
+    assert!(live_ref(&eng).burst.is_none(), "quiet close must finish the burst");
+    assert!(live_ref(&eng).pending_ident.is_empty());
+    assert_eq!(eng.accepted.len(), 1, "accepted={:?}", eng.accepted);
+    assert_eq!(eng.accepted[0].peak_frame, 147);
+}
+
+#[test]
+fn live_identity_rejection_releases_the_queue_without_stalling_stage() {
+    let mut eng = live_golden_engine(1, 0);
+    live_golden_seed(&mut eng, &live_golden_single_env());
+    eng.advance_nuclei_live(false);
+    assert_eq!(live_ref(&eng).pending_ident.len(), 1);
+
+    eng.nuc.as_mut().expect("nuclei state").p.min_conf = 0.99;
+    live_golden_flush_rows(&mut eng);
+    eng.advance_nuclei_live(false);
+    assert!(live_ref(&eng).pending_ident.is_empty());
+    assert!(eng.accepted.is_empty());
+    assert_eq!(eng.rejected, 1);
 }
 
 /// Two nuclei in one burst with exp_nuclei = 2 (hold off): both are judged, staged and merged into
@@ -462,11 +497,11 @@ fn live_golden_two_nuclei_grouped_into_one_accepted() {
     live_golden_flush_rows(&mut eng);
     eng.advance_nuclei_live(false);
     assert_eq!(eng.accepted.len(), 1, "accepted={:?}", eng.accepted);
-    let (score, pf, cmd, start, end) = eng.accepted[0];
-    assert_eq!((pf, cmd), (94, 0));
-    assert!((score - 0.85).abs() < 1e-4, "identity score={score}");
-    assert!((start - 0.90f32).abs() < 1e-5, "start={start}");
-    assert!((end - 1.48f32).abs() < 1e-5, "end={end}");
+    let a = &eng.accepted[0];
+    assert_eq!((a.peak_frame, a.cmd), (94, 0));
+    assert!((a.score - 0.85).abs() < 1e-4, "identity score={}", a.score);
+    assert!((a.start_sec - 0.90f32).abs() < 1e-5, "start={}", a.start_sec);
+    assert!((a.end_sec - 1.48f32).abs() < 1e-5, "end={}", a.end_sec);
     assert_eq!(eng.rejected, 0);
     {
         let nuc = eng.nuc.as_ref().expect("nuclei state");
