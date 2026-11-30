@@ -275,19 +275,17 @@ fn template_from_entry(e: &CmdEntry) -> crate::udkws_v2::CommandTemplate {
     }
 }
 
-/// Whether a cached entry can be used as-is. Each clause is an invalidation rule; the `exp_nuclei` /
-/// `seq_bits` pair is checked in both directions so a half-stale document cannot match.
+/// Whether a cached entry can be used as-is. Each clause is an invalidation rule.
 fn entry_is_valid(e: &CmdEntry, fingerprint: &str, out_dim: usize) -> bool {
     e.rec_fingerprint == fingerprint
         && e.centroid_bits.len() == out_dim
         && e.centroid_bits.iter().all(|&b| f32::from_bits(b).is_finite())
         // med_rows is always >= 3.0 (median_of.max(3.0)); a missing field defaults to 0 and is rejected
         && f64::from_bits(e.med_rows_bits) >= 3.0
-        // Sequence-template v2 fields: expected nuclei >= 1; sequence entries are checked for dimension
-        // and finiteness; consistency: n == 1 <=> no sequence (single-character commands never build one)
         && e.exp_nuclei >= 1
-        && ((e.exp_nuclei < 2 && e.seq_bits.is_empty())
-            || (e.exp_nuclei >= 2 && !e.seq_bits.is_empty()))
+        // A single-nucleus command never has a sequence. Multi-nucleus commands may lack one
+        // when every recording's character split failed; runtime grouping handles that fallback.
+        && (e.exp_nuclei >= 2 || e.seq_bits.is_empty())
         && e.seq_bits.iter().all(|r| {
             !r.is_empty()
                 && r.iter().all(|c| {
@@ -527,10 +525,10 @@ mod tests {
         }
     }
 
-    /// Every clause of `entry_is_valid` is an invalidation rule: a cache hit must be refused when any of
-    /// them is violated, and the `exp_nuclei` / `seq_bits` pair is checked in both directions.
+    /// A cache hit is refused when any invalidation rule is violated, while both supported
+    /// sequence shapes remain valid.
     #[test]
-    fn cache_entry_validity_rejects_every_stale_shape() {
+    fn cache_entry_validity_accepts_only_supported_shapes() {
         let dim = 2;
         let cases: Vec<(&str, CmdEntry, bool)> = vec![
             ("single nucleus, no sequence", entry_with(1, &[]), true),
@@ -575,7 +573,7 @@ mod tests {
             (
                 "multi-nucleus without a sequence",
                 entry_with(2, &[]),
-                false,
+                true,
             ),
             ("single nucleus with a sequence", entry_with(1, &[1]), false),
             (
@@ -596,6 +594,13 @@ mod tests {
         for (label, e, want) in cases {
             assert_eq!(entry_is_valid(&e, "fp", dim), want, "{label}");
         }
+    }
+
+    #[test]
+    fn cache_entry_without_sequence_roundtrips_as_grouping_template() {
+        let template = template_from_entry(&entry_with(3, &[]));
+        assert_eq!(template.exp_nuclei, 3);
+        assert!(template.seq.is_none());
     }
 
     // -- Pure logic --
