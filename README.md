@@ -9,7 +9,7 @@ Recognition runs entirely on-device with no network requests; commands, recordin
 ## Features
 
 - **Custom recordings** — record a few takes per command and it starts triggering
-- **Single-word triggering** — character-level discrimination, with multi-character commands and multiple pronunciations per command
+- **Single-word triggering** — character-level discrimination, with multi-character and multi-syllable commands
 - **Continuous triggering** — keep speaking commands back-to-back without restarting recognition
 - **Sustained hold** — hold a key while you keep vocalizing, with an optional repeat-press interval per command
 - **Key HUD** — optional semi-transparent, click-through overlay showing the held key and the last key

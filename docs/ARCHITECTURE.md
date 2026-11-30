@@ -43,7 +43,7 @@ hold route: 80 ms rows -> rolling pooled cosine + activity gate -> hold/release 
 ```
 src/
 ├── main.rs        entry point, CLI, data directory, settings→env bridge
-├── config.rs      commands.json (commands / macros / mutex / multi-pronunciation / gate)
+├── config.rs      commands.json (commands / macros / mutex / multi_nuclei / gate)
 ├── crypto.rs      AES-256-CTR encryption container
 ├── live.rs        capture -> processor -> key output
 ├── pak.rs         yuke.pak container

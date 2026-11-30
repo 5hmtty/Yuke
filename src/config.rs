@@ -53,7 +53,7 @@ pub fn v2_proto_commands(model_dir: &str) -> Vec<String> {
     names
 }
 
-/// "Multi-pronunciation" explicit override: `multi_nuclei` in commands.json takes effect when it is a bool;
+/// "Multi-nucleus" explicit override: `multi_nuclei` in commands.json takes effect when it is a bool;
 /// missing or non-boolean -> None = automatic (derived from the per-recording nucleus counts in the templates).
 pub fn multi_override(model_dir: &str, cmd: &str) -> Option<bool> {
     let p = std::path::Path::new(model_dir).join("commands.json");
@@ -62,7 +62,7 @@ pub fn multi_override(model_dir: &str, cmd: &str) -> Option<bool> {
     v.get("commands")?.get(cmd)?.get("multi_nuclei")?.as_bool()
 }
 
-/// Expected nucleus count after the override: explicitly disabling multi-pronunciation -> always 1; otherwise the template-derived value (minimum 1).
+/// Expected nucleus count after the override: explicitly disabling multi-nucleus -> always 1; otherwise the template-derived value (minimum 1).
 pub fn apply_multi_override(exp_from_templates: usize, ov: Option<bool>) -> usize {
     match ov {
         Some(false) => 1,

@@ -1,6 +1,6 @@
 //! Template freshness: records which inputs produced the template, so startup can decide whether to rebuild it.
 //!
-//! Input fingerprint = encoder choice (standard / noise-robust) + front-end mean removal + identity-window lookahead + per-command recordings / multi-pronunciation.
+//! Input fingerprint = encoder choice (standard / noise-robust) + front-end mean removal + identity-window lookahead + per-command recordings / multi-nucleus.
 //! A successful build writes `embed_proto_v2.meta.json`; once settings or recordings change, the fingerprint stops matching.
 
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,7 @@ fn save(model_dir: &str, meta: &Meta) -> anyhow::Result<()> {
 }
 
 /// Per-command template fingerprint: the recording files (name / size / mtime).
-/// Multi-pronunciation is part of the fingerprint: toggling it changes the expected trigger count, so it forces a rebuild.
+/// Multi-nucleus is part of the fingerprint: toggling it changes the expected trigger count, so it forces a rebuild.
 fn command_hash(model_dir: &str, cmd: &str) -> String {
     let mut s = String::new();
     s.push_str(cmd);

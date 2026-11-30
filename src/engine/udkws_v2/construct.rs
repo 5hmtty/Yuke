@@ -106,7 +106,7 @@ pub(super) fn build_nuclei_state(
         .iter()
         .map(|c| phrase_syllable_upper(model_dir, c))
         .collect();
-    // "Multi-pronunciation" explicit override: None = derive from templates, Some(false) = force a single nucleus
+    // "Multi-nucleus" explicit override: None = derive from templates, Some(false) = force a single nucleus
     let multi_ov: Vec<Option<bool>> = cmds
         .iter()
         .map(|c| crate::config::multi_override(model_dir, c))

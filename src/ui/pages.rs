@@ -88,7 +88,7 @@ pub(super) struct CmdRow {
     pub enabled: bool,
     pub recs: usize,
     pub mode: String,
-    /// "Multi-pronunciation" display value: explicit checkbox > template-derived (exp_nuclei >= 2)
+    /// "Multi-nucleus" display value: explicit checkbox > template-derived (exp_nuclei >= 2)
     pub multi: bool,
 }
 
@@ -607,7 +607,7 @@ impl ViqApp {
             GenProtoFull,
             AddCommand,
             ToggleAll(bool), // Header select-all: one log entry per save (unlike the per-row toggle)
-            ToggleMulti(String, bool), // Multi-pronunciation checkbox: persists multi_nuclei
+            ToggleMulti(String, bool), // Multi-nucleus checkbox: persists multi_nuclei
         }
         let mut actions: Vec<Action> = Vec::new();
         widgets::page_header(
@@ -945,7 +945,7 @@ impl ViqApp {
                     self.set_cmd_field(&name, "multi_nuclei", serde_json::Value::Bool(on));
                     self.persist_cfg();
                     self.log(&crate::tfmt!(
-                        "pronunciation {name} multi-pronunciation -> {on} (applies the next time recognition starts)",
+                        "pronunciation {name} multi-nucleus -> {on} (applies the next time recognition starts)",
                         name,
                         on
                     ));

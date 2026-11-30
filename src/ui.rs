@@ -711,7 +711,7 @@ pub struct ViqApp {
     armed_delete: Option<(ArmedDelete, std::time::Instant)>,
     /// Commands covered by v2 pronunciation templates (cache of the embed_proto_v2.json keys; data source for the status badge)
     proto_cover: std::collections::BTreeSet<String>,
-    /// "Multi-pronunciation" template-derived state (exp_nuclei >= 2 -> checked automatically)
+    /// "Multi-nucleus" template-derived state (exp_nuclei >= 2 -> checked automatically)
     cmd_multi_auto: std::collections::HashMap<String, bool>,
 
     // Mic monitor for extra takes (16 kHz mono; dropping it stops capture)

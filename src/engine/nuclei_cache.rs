@@ -175,7 +175,7 @@ fn cache_path(model_dir: &str) -> std::path::PathBuf {
     std::path::Path::new(model_dir).join("nuclei_templates_v2.json.enc")
 }
 
-/// Command -> expected nucleus count derived from templates (feeds the UI's multi-pronunciation state; missing cache -> empty map).
+/// Command -> expected nucleus count derived from templates (feeds the UI's multi-nucleus state; missing cache -> empty map).
 pub fn exp_nuclei_map(model_dir: &str) -> std::collections::HashMap<String, usize> {
     match read_cache(model_dir) {
         Ok(doc) if doc.version == cache_version() => doc
