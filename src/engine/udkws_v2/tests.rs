@@ -117,6 +117,36 @@ fn p2_memory_caps_diag_and_act_frames() {
     );
 }
 
+#[test]
+fn housekeeping_trims_rows_only_up_to_the_oldest_pending_identity() {
+    let mut eng = live_golden_engine(1, 0);
+    let row_count = 5000usize;
+    {
+        let nuc = eng.nuc.as_mut().expect("nuclei state");
+        let live = match &mut nuc.mode {
+            NucleiMode::Live(live) => live,
+            NucleiMode::Offline(_) => unreachable!("seeded live mode"),
+        };
+        let mut prefix = vec![0.0f64; 256];
+        for _ in 0..row_count {
+            prefix[0] += 1.0;
+            nuc.st8.cs.push(prefix.clone());
+            nuc.st8.rows.push(live_golden_row(0.0));
+        }
+        live.st8_seen = row_count;
+        live.pending_ident.push(PendingNucleus {
+            peak_frame: 4995 * 8,
+            burst_seq: 1,
+        });
+    }
+
+    eng.housekeeping_nuclei_live();
+    let nuc = eng.nuc.as_ref().expect("nuclei state");
+    assert_eq!(nuc.st8.head_base, 4993, "keep the pending identity window");
+    assert_eq!(nuc.st8.abs_len(), row_count, "absolute row numbers stay stable");
+    assert_eq!(nuc.st8.rows.len(), row_count - 4993);
+}
+
 /// Explicit setting override: takes effect, clamps out-of-range values and leaves None fields alone (the "no restart needed after changing settings" contract).
 #[test]
 fn engine_overrides_apply_and_clamp() {

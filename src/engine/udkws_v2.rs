@@ -793,7 +793,7 @@ impl Engine {
                 let curve_need = (live.st8_seen + 1).saturating_sub(w);
                 // Left edge of the window for the oldest unjudged nucleus (absolute row; the queue head is oldest, preserving order)
                 let ident_need = live.pending_ident.first().map(|p| {
-                    round_half_even((p.peak_frame as f64 - nuc.p.ident_back_sec - 0.04) / 0.08)
+                    round_half_even((p.peak_frame as f64 * 0.01 - nuc.p.ident_back_sec - 0.04) / 0.08)
                         .max(0) as usize
                 });
                 let keep_abs = ident_need.unwrap_or(curve_need).min(curve_need);
