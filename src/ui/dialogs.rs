@@ -1,8 +1,11 @@
 use super::*;
-use super::{theme, widgets};
 use crate::i18n_keys::k;
 use crate::lang::t;
 use eframe::egui;
+
+/// Height to reserve below the mutex panel's list area (logical points): one hairline plus the "Save mutex / Close" row.
+/// The list then takes the remaining height and never pushes that button row out of the window.
+const MUTEX_FOOTER_H: f32 = 52.0;
 
 /// Remove first, then insert, and **decrement the insert index by 1 when `from < insert`**: removing the source row shifts every later index down by one;
 /// without that correction the row lands one slot past the target (the classic off-by-one in drag reordering).
@@ -31,97 +34,17 @@ pub(super) fn macro_line_err_text(e: &crate::config::MacroLineErr) -> String {
 
 /// Append a run of hints **to the right of the last button** (pass them in visual left-to-right order).
 
-/// Compact, auto-sized dialog: a muted title, the body in a centred light container,
-/// and the footer buttons (right-aligned) below that container.
-fn dialog_shell(
-    ctx: &egui::Context,
-    id: &str,
-    title: &str,
-    width: f32,
-    footer: DialogFooter,
-    body: impl FnOnce(&mut egui::Ui) -> bool, // true = Enter triggered the confirm action
-) -> DialogChoice {
-    let mut choice = DialogChoice::None;
-    egui::Window::new(title)
-        .id(egui::Id::new(id))
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(width)
-        .default_height(120.0)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .min_width(width)
-        .max_width(width)
-        .show(ctx, |ui| {
-            ui.set_width(width);
-            ui.label(
-                egui::RichText::new(title)
-                    .size(14.0)
-                    .strong()
-                    .color(theme::MUTED),
-            );
-            ui.add_space(8.0);
-            // No fill: just an invisible auto-height grouping container.
-            egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width((width - 24.0).max(120.0));
-                    if body(ui) {
-                        choice = DialogChoice::Confirm;
-                    }
-                });
-            ui.add_space(10.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match footer {
-                    DialogFooter::Single(label) => {
-                        if widgets::secondary_button(ui, &label).clicked() {
-                            choice = DialogChoice::Cancel;
-                        }
-                    }
-                    DialogFooter::ConfirmCancel {
-                        confirm,
-                        enabled,
-                        cancel,
-                    } => {
-                        if widgets::primary_button_enabled(ui, &confirm, enabled).clicked() {
-                            choice = DialogChoice::Confirm;
-                        }
-                        if widgets::secondary_button(ui, &cancel).clicked() {
-                            choice = DialogChoice::Cancel;
-                        }
-                    }
-                }
-            });
-        });
-    choice
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DialogChoice {
-    None,
-    Confirm,
-    Cancel,
-}
-
-enum DialogFooter {
-    Single(String),
-    ConfirmCancel {
-        confirm: String,
-        enabled: bool,
-        cancel: String,
-    },
-}
-
-/// Fixed-width, right-aligned label cell for the edit page grid: colons line up and the
-/// widest label starts at the content's left edge.
-fn edit_label(ui: &mut egui::Ui, text: &str, width: f32) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, 20.0),
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            ui.label(egui::RichText::new(text).size(13.0).color(theme::TEXT));
-        },
-    );
+/// Overlong text is truncated via `Label::truncate`, so it never pushes the buttons out of the window.
+fn hints_after_buttons(ui: &mut egui::Ui, hints: &[(String, bool)]) {
+    for (text, warn) in hints {
+        let rt = egui::RichText::new(text);
+        let rt = if *warn {
+            rt.color(WARN_COLOR)
+        } else {
+            rt.weak()
+        };
+        ui.add(egui::Label::new(rt).truncate());
+    }
 }
 
 /// One candidate row in the mutex panel (hoisted to module level so the sorting pure function is directly testable).
@@ -194,130 +117,6 @@ fn sort_rec_rows(rows: &mut Vec<crate::recordings::CmdRecording>, col: RecCol, d
 }
 
 impl ViqApp {
-    pub(super) fn pron_edit_page(&mut self, ui: &mut egui::Ui) {
-        let Some(cmd) = self.pron_open.clone() else {
-            return;
-        };
-        let phrase = self
-            .cfg
-            .get("commands")
-            .and_then(|v| v.get(&cmd))
-            .and_then(|c| c.get("phrase"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&cmd)
-            .to_string();
-        let title = if self.pron_new {
-            t(k::UI_TTL_NEW_CMD)
-        } else {
-            t(k::UI_TTL_EDIT_CMD)
-        };
-        let covered = self.proto_cover.contains(&cmd);
-        let subtitle = format!(
-            "{} · id: {cmd} · {}",
-            if self.pron_new {
-                phrase.clone()
-            } else {
-                crate::tfmt!(k::UI_TTL_CMD, phrase)
-            },
-            if covered {
-                t(k::UI_BADGE_TEMPLATE_READY)
-            } else {
-                t(k::UI_BADGE_TEMPLATE_MISSING)
-            }
-        );
-        // Right-click anywhere on the edit page goes back (the Commands tab also does).
-        // While a macro/mutex popup is open, its clicks must not close the page behind it.
-        let popup_open = self.macro_editor_open.is_some() || self.mutex_editor_open.is_some();
-        let right_click_back = !popup_open
-            && ui.input(|i| {
-                i.pointer.secondary_clicked()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|p| ui.max_rect().contains(p))
-            });
-        ui.label(
-            egui::RichText::new(&title)
-                .size(18.0)
-                .strong()
-                .color(theme::TEXT),
-        );
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(&subtitle)
-                    .size(12.0)
-                    .color(theme::MUTED),
-            )
-            .truncate(),
-        )
-        .on_hover_text(&subtitle);
-        ui.add_space(12.0);
-
-        egui::ScrollArea::vertical()
-            .id_salt("pron_edit_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.pron_edit_ui(ui, &cmd);
-            });
-
-        if self.pron_open.is_some() && right_click_back {
-            self.leave_edit_page();
-        }
-    }
-
-    /// Leave the edit page: commit buffered fields, finish a new command, then close.
-    pub(super) fn leave_edit_page(&mut self) {
-        if let Some(cmd) = self.pron_open.clone() {
-            self.flush_pron_edit(&cmd);
-            self.close_edit_popup();
-        }
-    }
-
-    /// Commit the edit page's buffered fields (name, key, tap duration) in one write.
-    /// The other controls persist immediately; this covers what is only committed on blur/Enter.
-    fn flush_pron_edit(&mut self, cmd: &str) -> bool {
-        let mut changed = false;
-        if self.pron_new {
-            let name = self.add_phrase.trim().to_string();
-            if !name.is_empty() && name != self.cmd_field_str(cmd, "phrase") {
-                self.set_cmd_field(cmd, "phrase", serde_json::Value::String(name));
-                changed = true;
-            }
-        }
-        let mode = self.cmd_field_str(cmd, "mode");
-        if mode != "macro" {
-            let key = self.key_edit.trim().to_uppercase();
-            if !key.is_empty() && key != self.cmd_field_str(cmd, "key") {
-                self.set_cmd_field(cmd, "key", serde_json::Value::String(key.clone()));
-                self.key_edit = key;
-                changed = true;
-            }
-        }
-        if mode == "tap"
-            && self.tap_hold_for.as_deref() == Some(cmd)
-            && !self.tap_hold_buf.trim().is_empty()
-        {
-            if let Ok(v) = self.tap_hold_buf.trim().parse::<u32>() {
-                let ms = v.clamp(1, 1000);
-                let cur = self
-                    .cfg
-                    .get("commands")
-                    .and_then(|v| v.get(cmd))
-                    .and_then(|c| c.get("tap_hold_ms"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(30) as u32;
-                if ms != cur {
-                    self.set_cmd_field(cmd, "tap_hold_ms", serde_json::json!(ms));
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.persist_cfg();
-        }
-        changed
-    }
-
     fn pron_edit_ui(&mut self, ui: &mut egui::Ui, cmd: &str) {
         enum Action {
             Play(String),
@@ -333,8 +132,6 @@ impl ViqApp {
             SetMode(String),    // Trigger mode, four states (tap/toggle/macro/hold)
             SetHoldRepeat(u32), // Hold route: 0 = hold, > 0 = repeat-press interval (ms)
             SetTapHold(u32),    // Tap mode: key-down duration (ms)
-            SaveAll,
-            Leave,
         }
         let mut actions: Vec<Action> = Vec::new();
         let phrase = self
@@ -366,60 +163,52 @@ impl ViqApp {
             .unwrap_or("")
             .to_string();
         let mut save_name = false;
-        let mut mode_sel = cur_mode.clone();
-        let label_font = egui::FontId::proportional(13.0);
-        let label_w = [
-            t(k::UI_LBL_NAME),
-            t(k::UI_LBL_TRIGGER_MODE),
-            t(k::UI_LBL_HOLD_REPEAT),
-            t(k::UI_LBL_KEY_MAPPING),
-        ]
-        .into_iter()
-        .map(|s| {
-            ui.fonts(|f| {
-                f.layout_no_wrap(s, label_font.clone(), theme::TEXT)
-                    .size()
-                    .x
-            })
-        })
-        .fold(0.0_f32, f32::max)
-        .ceil();
-        ui.horizontal(|ui| {
-            ui.add_space(16.0);
-            ui.vertical(|ui| {
-                egui::Grid::new("cmd_edit_basic")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                if is_new {
-                    edit_label(ui, &t(k::UI_LBL_NAME), label_w);
-                    ui.horizontal(|ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.add_phrase)
-                                .desired_width(220.0)
-                                .background_color(theme::FIELD_BG)
-                                .margin(egui::Margin::symmetric(8, 6))
-                                .hint_text(t(k::UI_HINT_NAME_EXAMPLE)),
-                        );
-                        if self.pron_new_focus {
-                            resp.request_focus();
-                            self.pron_new_focus = false;
-                        }
-                        let typed = self.add_phrase.trim().to_string();
-                        if !typed.is_empty()
-                            && typed != cfg_phrase
-                            && (resp.lost_focus()
-                                || ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        {
-                            save_name = true;
-                        }
-                        ui.weak(t(k::UI_HINT_NAME_ENTER));
-                    });
-                    ui.end_row();
+        if is_new {
+            ui.horizontal(|ui| {
+                ui.label(t(k::UI_LBL_NAME));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.add_phrase)
+                        .desired_width(220.0)
+                        .hint_text(t(k::UI_HINT_NAME_EXAMPLE)),
+                );
+                if self.pron_new_focus {
+                    resp.request_focus();
+                    self.pron_new_focus = false;
                 }
+                let typed = self.add_phrase.trim().to_string();
+                if !typed.is_empty()
+                    && typed != cfg_phrase
+                    && (resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    save_name = true;
+                }
+                ui.weak(t(k::UI_HINT_NAME_ENTER));
+            });
+        } else {
+            // -- Status badges: command name plus whether the pronunciation template exists (prominent) --
+            ui.horizontal(|ui| {
+                ui.heading(crate::tfmt!(k::UI_TTL_CMD, phrase));
+                ui.weak(format!("（id: {cmd}）"));
+                let covered = self.proto_cover.contains(cmd);
+                if covered {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(76, 175, 80),
+                        t(k::UI_BADGE_TEMPLATE_READY),
+                    );
+                } else {
+                    ui.colored_label(WARN_COLOR, t(k::UI_BADGE_TEMPLATE_MISSING));
+                }
+            });
+        }
+        ui.separator();
 
-                edit_label(ui, &t(k::UI_LBL_TRIGGER_MODE), label_w);
-                ui.horizontal(|ui| {
+        if self.rec_counts.get(cmd).copied().unwrap_or(0) == 0 {
+            ui.colored_label(WARN_COLOR, t(k::UI_HINT_NO_RECS));
+        }
+
+        let mut mode_sel = cur_mode.clone();
+        ui.horizontal(|ui| {
+            ui.label(t(k::UI_LBL_TRIGGER_MODE));
             egui::ComboBox::from_id_salt(format!("mode_select_{cmd}"))
                 .selected_text(mode_label(&mode_sel))
                 .width(110.0)
@@ -445,7 +234,7 @@ impl ViqApp {
                     }
                 });
             if cur_mode == "macro" {
-                if widgets::secondary_button(ui, t(k::UI_TTL_MACRO_EDITOR)).clicked()
+                if ui.button(t(k::UI_TTL_MACRO_EDITOR)).clicked()
                     && self.macro_editor_open.as_deref() != Some(cmd)
                 {
                     self.macro_editor_open = Some(cmd.to_string());
@@ -465,11 +254,9 @@ impl ViqApp {
                     self.tap_hold_buf = cur.to_string();
                 }
                 let resp = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.tap_hold_buf)
-                            .desired_width(64.0)
-                            .background_color(theme::FIELD_BG)
-                            .margin(egui::Margin::symmetric(8, 6)),
+                    .add_sized(
+                        [56.0, 20.0],
+                        egui::TextEdit::singleline(&mut self.tap_hold_buf),
                     )
                     .on_hover_text(t(k::UI_HINT_TAP_HOLD));
                 let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -495,12 +282,10 @@ impl ViqApp {
                 "hold" => t(k::UI_HINT_HOLD_ROUTE),
                 _ => t(k::UI_HINT_TAP),
             });
-                });
-                ui.end_row();
-
-                if mode_sel == "hold" {
-                    edit_label(ui, &t(k::UI_LBL_HOLD_REPEAT), label_w);
-                    ui.horizontal(|ui| {
+        });
+        if mode_sel == "hold" {
+            ui.horizontal(|ui| {
+                ui.label(t(k::UI_LBL_HOLD_REPEAT));
                 let cur = self
                     .cfg
                     .get("commands")
@@ -525,24 +310,23 @@ impl ViqApp {
                 if repeat != cur {
                     actions.push(Action::SetHoldRepeat(repeat));
                 }
-                    });
-                    ui.end_row();
-                }
-
-                edit_label(ui, &t(k::UI_LBL_KEY_MAPPING), label_w);
-                ui.horizontal_wrapped(|ui| {
-                    if cur_mode == "macro" {
-                        ui.weak(t(k::UI_HINT_KEY_BY_MACRO));
-                    } else {
+            });
+        }
+        if cur_mode == "macro" {
+            ui.horizontal(|ui| {
+                ui.label(t(k::UI_LBL_KEY_MAPPING));
+                ui.weak(t(k::UI_HINT_KEY_BY_MACRO));
+                self.mutex_button_ui(ui, cmd);
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(t(k::UI_LBL_KEY_MAPPING));
                 let armed = self.capture_key_for == Some(cmd.to_string());
                 let mut edit = self.key_edit.clone();
                 let mut do_capture = false;
                 let resp = ui.add_enabled(
                     !armed,
-                    egui::TextEdit::singleline(&mut edit)
-                        .background_color(theme::FIELD_BG)
-                                    .margin(egui::Margin::symmetric(8, 6))
-                        .desired_width(150.0),
+                    egui::TextEdit::singleline(&mut edit).desired_width(150.0),
                 );
                 if resp.changed() {
                     self.key_edit = edit.clone();
@@ -564,18 +348,18 @@ impl ViqApp {
                     actions.push(Action::CaptureKey);
                 }
                 if armed {
-                    if widgets::secondary_button(ui, t(k::UI_BTN_CANCEL)).clicked() {
+                    if ui.button(t(k::UI_BTN_CANCEL)).clicked() {
                         self.capture_key_for = None;
                         self.status = t(k::MSG_KEY_CAPTURE_CANCELLED);
                     }
-                } else if widgets::secondary_button(ui, t(k::UI_BTN_CLEAR_KEY)).clicked() {
+                } else if ui.button(t(k::UI_BTN_CLEAR_KEY)).clicked() {
                     actions.push(Action::ClearKey);
                 }
                 // Visible hint while capturing (ESC to cancel is the expectation; the exit is the "Cancel" button at the left of this row)
                 if armed {
-                    ui.colored_label(theme::WARNING, t(k::UI_HINT_PRESS_KEY));
+                    ui.colored_label(WARN_COLOR, t(k::UI_HINT_PRESS_KEY));
                 }
-                if widgets::secondary_button(ui, t(k::UI_BTN_OSK)).clicked() {
+                if ui.button(t(k::UI_BTN_OSK)).clicked() {
                     // Opens the on-screen keyboard and enters capture mode: osk presses travel through the capture path, which records the full chord
                     // (SHIFT+A etc.); typing straight into the field would lose the modifiers (only the uppercase character remains).
                     actions.push(Action::LaunchOsk(cmd.to_string()));
@@ -598,57 +382,77 @@ impl ViqApp {
                     self.key_mod_sel.clear();
                     actions.push(Action::SetModKey(picked));
                 }
-                    }
-                    self.mutex_button_ui(ui, cmd);
-                });
-                ui.end_row();
-                    });
+                self.mutex_button_ui(ui, cmd);
             });
-        });
-        ui.add_space(16.0);
-        let loading = self.capture_job != CaptureJob::None;
-        let busy = self.proto_busy();
-        // -- Recording actions; Save/Back sit at the right edge of this row --
+        }
+
+        ui.separator();
+        // -- Recording actions (add takes / regenerate template / rename, placed next to the existing recordings) --
         ui.horizontal(|ui| {
             if self.rec_mic.is_some() {
-                if widgets::secondary_button(ui, t(k::UI_BTN_STOP_RECORDING)).clicked() {
+                if ui.button(t(k::UI_BTN_STOP_RECORDING)).clicked() {
                     actions.push(Action::StopRec);
                 }
-            } else if widgets::primary_button(ui, t(k::UI_BTN_RECORD)).clicked() {
+            } else if ui.button(t(k::UI_BTN_RECORD)).clicked() {
                 actions.push(Action::StartRec);
             }
-            let resp =
-                widgets::secondary_button_enabled(ui, t(k::UI_BTN_REBUILD_TEMPLATE), !busy && !loading);
+            let loading = self.capture_job != CaptureJob::None;
+            let busy = self.proto_busy();
+            let gen_this = matches!(
+                &self.proto_job,
+                Some(ProtoJob { kind: ProtoKind::Single(c), .. }) if c == cmd
+            );
+            let resp = ui.add_enabled(
+                !busy && !loading,
+                egui::Button::new(t(k::UI_BTN_REBUILD_TEMPLATE)),
+            );
             if resp.clicked() {
                 actions.push(Action::GenProtoSingle);
             }
-            if widgets::secondary_button(ui, t(k::UI_BTN_RENAME_CMD)).clicked() {
+            if ui.button(t(k::UI_BTN_RENAME_CMD)).clicked() {
                 self.rename_buf = phrase.clone();
                 self.rename = Some(Rename::CommandPhrase(cmd.to_string()));
             }
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(t(k::UI_LBL_RECORDINGS))
-                    .size(12.0)
-                    .color(theme::MUTED),
-            );
-            super::pages::count_badge(ui, self.rec_list.len());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::primary_button_sized(ui, t(k::UI_BTN_SAVE), 76.0, 32.0, true).clicked()
-                {
-                    actions.push(Action::SaveAll);
-                }
-                if widgets::secondary_button_sized(ui, t(k::UI_BTN_BACK), 76.0, 32.0, true)
-                    .clicked()
-                {
-                    actions.push(Action::Leave);
-                }
-            });
+
+            // Hint area: appended to the right of "Rename command" (array order = visual left to right; the most important red text goes last)
+            let mut hints: Vec<(String, bool)> = Vec::new();
+            if self.ctx.is_some() {
+                hints.push((t(k::MSG_REC_SHARES_MIC), false));
+            }
+            if busy {
+                hints.push(if gen_this {
+                    (t(k::MSG_TEMPLATE_BUILDING_SHORT), true)
+                } else {
+                    (t(k::MSG_TEMPLATE_BUSY_OTHER), false)
+                });
+            } else if loading {
+                hints.push((t(k::MSG_ENGINE_LOADING_NO_BUILD), false));
+            }
+            if self.rec_mic.is_some() {
+                let elapsed = self
+                    .rec_start_at
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                hints.push((
+                    crate::lang::tf(
+                        k::MSG_RECORDING_ELAPSED,
+                        &[
+                            ("{elapsed}", &format!("{elapsed:.1}")),
+                            ("{phrase}", &phrase),
+                        ],
+                    ),
+                    true,
+                ));
+            }
+            hints_after_buttons(ui, &hints);
         });
-        // -- Recording list (inline under the basic settings; bounded so the page keeps scrolling) --
-        ui.add_space(6.0);
-        let list_h = ((self.rec_list.len() as f32 + 1.0) * 34.0).clamp(68.0, 320.0);
-        let rh = 34.0;
+        // -- Recording list --
+        ui.horizontal(|ui| {
+            ui.label(t(k::UI_LBL_RECORDINGS));
+            super::pages::count_badge(ui, self.rec_list.len());
+        });
+        let list_h = (ui.available_height() - 44.0).max(60.0);
+        let rh = ui.spacing().interact_size.y;
         if let Some((col, desc)) = self.rec_sort {
             sort_rec_rows(&mut self.rec_list, col, desc);
         }
@@ -663,18 +467,18 @@ impl ViqApp {
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 // File / origin / duration / time / actions (the last column takes the remaining width)
                 .column(
-                    egui_extras::Column::initial(160.0)
-                        .at_least(70.0)
+                    egui_extras::Column::initial(170.0)
+                        .at_least(80.0)
                         .clip(true),
                 )
                 .column(egui_extras::Column::initial(52.0).at_least(40.0))
                 .column(egui_extras::Column::initial(52.0).at_least(40.0))
                 .column(
-                    egui_extras::Column::initial(140.0)
-                        .at_least(70.0)
+                    egui_extras::Column::initial(150.0)
+                        .at_least(80.0)
                         .clip(true),
                 )
-                .column(egui_extras::Column::remainder().at_least(104.0))
+                .column(egui_extras::Column::remainder().at_least(112.0))
                 .header(rh, |mut header| {
                     let cols = [
                         (t(k::UI_TBL_FILE), RecCol::File),
@@ -718,7 +522,7 @@ impl ViqApp {
                                 ui.add(egui::Label::new(&r.ts).truncate());
                             });
                             row.col(|ui| {
-                                if widgets::secondary_button(ui, t(k::UI_BTN_PLAY)).clicked() {
+                                if ui.button(t(k::UI_BTN_PLAY)).clicked() {
                                     actions.push(Action::Play(r.file.clone()));
                                 }
                                 // Double-click delete -- the first click turns red ("confirm delete"), the second executes
@@ -726,12 +530,12 @@ impl ViqApp {
                                     cmd: cmd.to_string(),
                                     file: r.file.clone(),
                                 });
-                                let label = if armed_rec {
-                                    t(k::UI_BTN_CONFIRM_DELETE)
+                                let del_btn = ui.button(if armed_rec {
+                                    egui::RichText::new(t(k::UI_BTN_CONFIRM_DELETE))
+                                        .color(WARN_COLOR)
                                 } else {
-                                    t(k::UI_BTN_DELETE)
-                                };
-                                let del_btn = widgets::destructive_button(ui, &label);
+                                    egui::RichText::new(t(k::UI_BTN_DELETE))
+                                });
                                 if del_btn.clicked() {
                                     actions.push(Action::DelRec(r.file.clone()));
                                 }
@@ -740,6 +544,17 @@ impl ViqApp {
                     }
                 });
         });
+
+        // -- Bottom close (the explicit exit inside the dialog) --
+        // Unified for both the new and edit modes. Finishing a new command (no name -> a default name; nothing filled in -> delete the command)
+        // is handled uniformly by `close_edit_popup` -> `finalize_new_command`.
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button(t(k::UI_BTN_CLOSE)).clicked() {
+                self.close_edit_popup();
+            }
+        });
+
         if save_name {
             let name = self.add_phrase.trim().to_string();
             self.set_cmd_field(cmd, "phrase", serde_json::Value::String(name.clone()));
@@ -747,8 +562,6 @@ impl ViqApp {
             self.status = crate::tfmt!(k::MSG_CMD_NAMED, name);
         }
 
-        let mut save_all = false;
-        let mut leave = false;
         for a in actions {
             match a {
                 Action::Play(file) => self.play_rec(&file),
@@ -826,19 +639,40 @@ impl ViqApp {
                 }
                 Action::GenProtoSingle => self.start_proto_single(cmd),
                 Action::LaunchOsk(target) => self.launch_osk(Some(&target)),
-                Action::SaveAll => save_all = true,
-                Action::Leave => leave = true,
             }
         }
-        if save_all && !self.flush_pron_edit(cmd) {
-            self.status = if self.ctx.is_some() {
-                t(k::MSG_SAVED_LIVE)
-            } else {
-                t(k::MSG_SAVED_NEXT_START)
-            };
-        }
-        if leave {
-            self.leave_edit_page();
+    }
+
+    /// Edit popup shell (drawn every frame while pron_open = Some(cmd); content in pron_edit_ui).
+    pub(super) fn draw_edit_popup(&mut self, ctx: &egui::Context) {
+        let Some(cmd) = self.pron_open.clone() else {
+            return;
+        };
+        const W: f32 = 560.0;
+        const H0: f32 = 480.0;
+        let mut open = true;
+        let center = ctx.screen_rect().center();
+        // The title varies by mode but the **id is fixed** (`.id(Id::new(..))`): both states share one window's
+        // position and size memory, so the create dialog grows into the edit dialog in place without jumping or resizing.
+        let title = if self.pron_new {
+            t(k::UI_TTL_NEW_CMD)
+        } else {
+            t(k::UI_TTL_EDIT_CMD)
+        };
+        egui::Window::new(title)
+            .id(egui::Id::new("pron_edit_win"))
+            .open(&mut open)
+            .default_pos(center - egui::vec2(W, H0) / 2.0)
+            .default_size(egui::vec2(W, H0))
+            .min_size(egui::vec2(W, H0))
+            .max_size(egui::vec2(W, 900.0))
+            .collapsible(false)
+            .resizable([false, true])
+            .show(ctx, |ui| {
+                self.pron_edit_ui(ui, &cmd);
+            });
+        if !open {
+            self.close_edit_popup();
         }
     }
 
@@ -872,17 +706,17 @@ impl ViqApp {
         self.log(&line);
     }
 
-    pub(super) fn macro_edit_page(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_macro_editor(&mut self, ctx: &egui::Context) {
         let Some(cmd) = self.macro_editor_open.clone() else {
             return;
         };
-        // The command was deleted (not found in cfg) -> close the editor automatically (no editing or saving a ghost command)
+        // The command was deleted (not found in cfg) -> close the window automatically (no editing or saving a ghost command)
         if self.cfg.get("commands").and_then(|v| v.get(&cmd)).is_none() {
             self.macro_editor_open = None;
             self.macro_edit_for = None;
             return;
         }
-        // Macro buffer sync: reload from cfg on first open and when switching to another command
+        // Macro buffer sync (same popup mechanism): reload from cfg on first open and when switching to another command
         if self.macro_edit_for.as_deref() != Some(cmd.as_str()) {
             self.macro_edit_for = Some(cmd.clone());
             self.macro_edit = macro_rows_from_cfg(&self.cfg, &cmd);
@@ -898,23 +732,19 @@ impl ViqApp {
             .filter(|s| !s.is_empty())
             .unwrap_or(&cmd)
             .to_string();
-        let ctx = ui.ctx().clone();
-        let right_click_back = !self.macro_import_open
-            && ui.input(|i| {
-                i.pointer.secondary_clicked()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|p| ui.max_rect().contains(p))
-            });
+        let mut open = true; // Window close button (egui::Window::open)
         let mut do_save = false;
         let mut do_close = false;
-        ui.label(
-            egui::RichText::new(crate::tfmt!(k::UI_TTL_MACRO_EDITOR_CMD, phrase))
-                .size(18.0)
-                .strong()
-                .color(theme::TEXT),
-        );
-        ui.add_space(10.0);
+        const MW: f32 = 440.0;
+        const MH0: f32 = 420.0;
+        egui::Window::new(crate::tfmt!(k::UI_TTL_MACRO_EDITOR_CMD, phrase))
+            .open(&mut open)
+            .collapsible(false)
+            .default_size(egui::vec2(MW, MH0))
+            .min_size(egui::vec2(MW, MH0))
+            .max_size(egui::vec2(MW, 1000.0))
+            .resizable([false, true])
+            .show(ctx, |ui| {
                 let mut rows = std::mem::take(&mut self.macro_edit);
                 let est_ms: u64 = rows
                     .iter()
@@ -937,7 +767,7 @@ impl ViqApp {
                     );
                     if over_time || over_count {
                         ui.colored_label(
-                            theme::DANGER,
+                            WARN_COLOR,
                             egui::RichText::new(format!(
                                 "{summary} {}",
                                 t(k::ERR_MACRO_OVER_LIMIT)
@@ -955,51 +785,43 @@ impl ViqApp {
                 let mut drag_move: Option<(usize, usize)> = None; // (from, insert position)
                 let dragging = egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx());
                 ui.horizontal(|ui| {
-                    if widgets::secondary_button(ui, t(k::UI_BTN_ADD_ACTION)).clicked() {
+                    if ui.button(t(k::UI_BTN_ADD_ACTION)).clicked() {
                         add_clicked = true;
                     }
-                    if widgets::secondary_button(ui, t(k::UI_BTN_TEXT_EDIT)).clicked() {
+                    if ui.button(t(k::UI_BTN_TEXT_EDIT)).clicked() {
                         // Pre-fill the current sequence: entering this mode means "edit these actions as text"
                         self.macro_import_buf = macro_rows_to_text(&rows);
                         self.macro_import_errs.clear();
                         self.macro_import_open = true;
-                    }
-                    if !rows.is_empty() && rows.iter().any(|r| !macro_row_valid(r)) {
-                        ui.colored_label(theme::DANGER, t(k::ERR_MACRO_ROW_INVALID));
                     }
                     // Save macro: invalid lines or over-limit greys out and writes nothing to disk
                     let can_save = !rows.is_empty()
                         && !over_count
                         && !over_time
                         && rows.iter().all(macro_row_valid);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::primary_button_enabled(
-                            ui,
-                            &t(k::UI_BTN_SAVE_MACRO),
-                            can_save,
-                        )
-                        .clicked()
-                        {
-                            do_save = true;
-                        }
-                        if widgets::secondary_button_sized(
-                            ui,
-                            t(k::UI_BTN_BACK),
-                            76.0,
-                            32.0,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            do_close = true;
-                        }
-                    });
+                    let resp = ui.add_enabled(
+                        can_save,
+                        egui::Button::new(
+                            egui::RichText::new(t(k::UI_BTN_SAVE_MACRO))
+                                .color(egui::Color32::from_rgb(76, 175, 80)),
+                        ),
+                    );
+                    if resp.clicked() {
+                        do_save = true;
+                    }
+                    if !rows.is_empty() && rows.iter().any(|r| !macro_row_valid(r)) {
+                        ui.colored_label(WARN_COLOR, t(k::ERR_MACRO_ROW_INVALID));
+                    }
+                    if ui.button(t(k::UI_BTN_CLOSE)).clicked() {
+                        do_close = true;
+                    }
                 });
-                ui.add_space(6.0);
-                // The list fills the page; ~44pt are reserved for the re-entry row below.
-                // (This page has a stable height, so `available_height` no longer feeds a
-                // window auto-size loop -- that is what made the old popup creep larger.)
-                let rows_h = (ui.available_height() - 44.0).max(120.0);
+                ui.separator();
+                // The action list takes the remaining height: together with the window's min_size it makes "0 rows and 64 rows occupy the same space",
+                // otherwise content height drives window auto-sizing (per the egui docs, even resizable(false) can still auto-resize,
+                // so a size cap and content adaptation are both needed to box it in).
+                // Reserve ~34pt for the re-entry policy row below.
+                let rows_h = (ui.available_height() - 34.0).max(90.0);
                 let mut row_bounds: Vec<egui::Rect> = Vec::new();
                 egui::ScrollArea::vertical()
                     .id_salt("macro_rows_scroll")
@@ -1044,33 +866,11 @@ impl ViqApp {
                                         t(k::UI_HINT_MACRO_KEY)
                                     };
                                     let mut param = rows[i].param.clone();
-                                    let invalid = !macro_row_valid(&rows[i]);
-                                    ui.scope(|ui| {
-                                        if invalid {
-                                            // Colour the field's own border red instead of
-                                            // drawing a second ring inside it.
-                                            let stroke =
-                                                egui::Stroke::new(1.0, theme::DANGER);
-                                            let visuals = ui.visuals_mut();
-                                            visuals.selection.stroke = stroke;
-                                            for w in [
-                                                &mut visuals.widgets.noninteractive,
-                                                &mut visuals.widgets.inactive,
-                                                &mut visuals.widgets.hovered,
-                                                &mut visuals.widgets.active,
-                                                &mut visuals.widgets.open,
-                                            ] {
-                                                w.bg_stroke = stroke;
-                                            }
-                                        }
-                                        let _ = ui.add(
-                                            egui::TextEdit::singleline(&mut param)
-                                                .hint_text(param_hint)
-                                                .background_color(theme::FIELD_BG)
-                                                .margin(egui::Margin::symmetric(8, 6))
-                                                .desired_width(120.0),
-                                        );
-                                    });
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut param)
+                                            .hint_text(param_hint)
+                                            .desired_width(120.0),
+                                    );
                                     rows[i].param = param;
                                     let cap_target = format!("__macro_{i}__");
                                     let capturing_this = self.capture_key_for.as_deref()
@@ -1084,6 +884,14 @@ impl ViqApp {
                                         ui.spinner();
                                     } else if ui.small_button("⌨").clicked() {
                                         self.capture_key_for = Some(cap_target);
+                                    }
+                                    if !macro_row_valid(&rows[i]) {
+                                        ui.painter().rect_stroke(
+                                            resp.rect,
+                                            3.0,
+                                            egui::Stroke::new(1.5, WARN_COLOR),
+                                            egui::StrokeKind::Inside,
+                                        );
                                     }
                                     // Up/down move + remove (edit the buffer directly; collect then apply)
                                     ui.add_enabled_ui(i > 0, |ui| {
@@ -1244,15 +1052,20 @@ impl ViqApp {
                         self.log(&line);
                     }
                 });
+            });
         // Save runs after the buffer is written back (macro_save_from_edit reads self.macro_edit)
         if do_save {
             self.macro_save_from_edit(&cmd);
         }
-        // Back/right-click: the buffer stays in macro_edit and is reloaded via macro_edit_for on reopen.
-        if do_close || right_click_back {
+        // Close: the X or the Close button (the buffer stays in macro_edit and is reloaded via macro_edit_for on reopen)
+        if do_close {
+            open = false;
+        }
+        if !open {
             self.macro_editor_open = None;
             self.macro_edit_for = None;
         }
+        // ⚠ This window is nested (the parent already owns a name), so the title carries the phrase to tell multiple open editors apart.
         if self.macro_import_open {
             let mut buf = std::mem::take(&mut self.macro_import_buf);
             let buf_before = buf.clone();
@@ -1261,39 +1074,22 @@ impl ViqApp {
             let mut do_copy = false;
             let mut do_close_import = false;
             const TW: f32 = 420.0;
-            let title = crate::tfmt!(k::UI_TTL_TEXT_EDIT, phrase);
-            egui::Window::new(&title)
-                .id(egui::Id::new("macro_text_win"))
-                .title_bar(false)
+            egui::Window::new(crate::tfmt!(k::UI_TTL_TEXT_EDIT, phrase))
                 .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .default_size(egui::vec2(TW, 300.0))
                 .min_size(egui::vec2(TW, 240.0))
                 .max_size(egui::vec2(TW, 700.0))
                 .resizable([false, true])
-                .show(&ctx, |w| {
-                    w.label(
-                        egui::RichText::new(&title)
-                            .size(14.0)
-                            .strong()
-                            .color(theme::MUTED),
-                    );
-                    w.add_space(8.0);
-                    w.label(
-                        egui::RichText::new(t(k::UI_HINT_MACRO_TEXT_RULES))
-                            .size(12.0)
-                            .color(theme::MUTED),
-                    );
-                    let text_h = 200.0;
+                .show(ctx, |w| {
+                    w.label(t(k::UI_HINT_MACRO_TEXT_RULES));
+                    let text_h = (w.available_height() - 70.0).max(90.0);
                     w.add_sized(
                         egui::vec2(w.available_width(), text_h),
-                        egui::TextEdit::multiline(&mut buf)
-                            .background_color(theme::FIELD_BG)
-                            .margin(egui::Margin::symmetric(8, 6)),
+                        egui::TextEdit::multiline(&mut buf),
                     );
                     if !errs.is_empty() {
                         w.colored_label(
-                            theme::DANGER,
+                            WARN_COLOR,
                             crate::lang::tf(
                                 k::ERR_MACRO_LINES_INVALID,
                                 &[("{n}", &errs.len().to_string())],
@@ -1301,7 +1097,7 @@ impl ViqApp {
                         );
                         for (ln, e) in &errs {
                             w.colored_label(
-                                theme::DANGER,
+                                WARN_COLOR,
                                 crate::lang::tf(
                                     k::ERR_MACRO_LINE_DETAIL,
                                     &[
@@ -1312,16 +1108,15 @@ impl ViqApp {
                             );
                         }
                     }
-                    w.add_space(10.0);
-                    w.with_layout(egui::Layout::right_to_left(egui::Align::Center), |w| {
-                        if widgets::primary_button(w, t(k::UI_BTN_SAVE)).clicked() {
+                    w.horizontal(|w| {
+                        if w.button(t(k::UI_BTN_SAVE)).clicked() {
                             do_apply = true;
                         }
-                        if widgets::secondary_button(w, t(k::UI_BTN_CANCEL)).clicked() {
-                            do_close_import = true;
-                        }
-                        if widgets::secondary_button(w, t(k::UI_BTN_COPY_TEXT)).clicked() {
+                        if w.button(t(k::UI_BTN_COPY_TEXT)).clicked() {
                             do_copy = true;
+                        }
+                        if w.button(t(k::UI_BTN_CANCEL)).clicked() {
+                            do_close_import = true;
                         }
                     });
                 });
@@ -1388,7 +1183,7 @@ impl ViqApp {
     }
 
     fn mutex_button_ui(&mut self, ui: &mut egui::Ui, cmd: &str) {
-        if widgets::secondary_button(ui, t(k::UI_BTN_MUTEX)).clicked() && self.mutex_editor_open.as_deref() != Some(cmd)
+        if ui.button(t(k::UI_BTN_MUTEX)).clicked() && self.mutex_editor_open.as_deref() != Some(cmd)
         {
             self.mutex_editor_open = Some(cmd.to_string());
             self.mutex_edit_for = None; // Force the buffer to reload for this command
@@ -1464,29 +1259,19 @@ impl ViqApp {
         let checked: std::collections::BTreeSet<String> = self.mutex_edit.iter().cloned().collect();
         let (col, desc) = self.mutex_sort.unwrap_or((MutexCol::Name, false));
         sort_mutex_rows(&mut rows, &checked, self.mutex_pin_checked, col, desc);
+        let mut open = true; // Window close button (egui::Window::open)
         let mut do_save = false;
         let mut do_close = false;
         // The command selected in the top dropdown: only recorded this frame, switched after the window closes (switching writes to disk and reloads buffers)
         let mut switch_to: Option<String> = None;
-        let title = crate::tfmt!(k::UI_TTL_MUTEX, phrase);
-        egui::Window::new(&title)
+        egui::Window::new(crate::tfmt!(k::UI_TTL_MUTEX, phrase))
             .id(egui::Id::new("mutex_win"))
-            .title_bar(false)
+            .open(&mut open)
             .collapsible(false)
-            .movable(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_size(egui::vec2(520.0, 430.0))
-            .min_width(520.0)
-            .max_width(520.0)
+            .resizable(true)
+            .default_size(egui::vec2(520.0, 460.0))
+            .min_size(egui::vec2(420.0, 280.0))
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(&title)
-                        .size(14.0)
-                        .strong()
-                        .color(theme::MUTED),
-                );
-                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.label(t(k::UI_LBL_CMD));
                     let mut sel = cmd.clone();
@@ -1507,127 +1292,86 @@ impl ViqApp {
                     if sel != cmd {
                         switch_to = Some(sel);
                     }
-                    widgets::checkbox(ui, &mut self.mutex_pin_checked, &t(k::UI_CHK_PIN_CHECKED));
+                    ui.checkbox(&mut self.mutex_pin_checked, t(k::UI_CHK_PIN_CHECKED));
                 });
                 ui.label(t(k::UI_HINT_MUTEX));
-                ui.add_space(8.0);
+                ui.separator();
                 if rows.is_empty() {
                     ui.weak(t(k::UI_HINT_NO_OTHER_CMDS));
                 } else {
-                    let list_h = 280.0;
-                    let table_w = 440.0_f32.min(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let pad = ((ui.available_width() - table_w) / 2.0).max(0.0);
-                        ui.add_space(pad);
-                        ui.vertical(|ui| {
-                            ui.set_width(table_w);
-                            ui.scope(|ui| {
-                                ui.style_mut().visuals.widgets.noninteractive.bg_stroke =
-                                    egui::Stroke::NONE;
-                                egui_extras::TableBuilder::new(ui)
-                                    .id_salt("mutex_table")
-                                    .striped(true)
-                                    .resizable(true)
-                                    .min_scrolled_height(60.0)
-                                    .max_scroll_height(list_h)
-                                    .cell_layout(egui::Layout::left_to_right(
-                                        egui::Align::Center,
-                                    ))
-                                    .column(egui_extras::Column::initial(40.0).at_least(36.0))
-                                    .column(
-                                        egui_extras::Column::remainder()
-                                            .at_least(100.0)
-                                            .clip(true),
-                                    )
-                                    .column(egui_extras::Column::initial(90.0).at_least(60.0))
-                                    .column(
-                                        egui_extras::Column::initial(110.0)
-                                            .at_least(70.0)
-                                            .clip(true),
-                                    )
-                                    .header(30.0, |mut header| {
-                                        header.col(|ui| {
-                                            ui.weak(t(k::UI_TBL_EXCLUSIVE));
-                                        });
-                                        header.col(|ui| {
-                                            sort_header(
-                                                ui,
-                                                &t(k::UI_TBL_NAME),
-                                                MutexCol::Name,
-                                                &mut self.mutex_sort,
-                                            );
-                                        });
-                                        header.col(|ui| {
-                                            sort_header(
-                                                ui,
-                                                &t(k::UI_TBL_TRIGGER_MODE),
-                                                MutexCol::Mode,
-                                                &mut self.mutex_sort,
-                                            );
-                                        });
-                                        header.col(|ui| {
-                                            sort_header(
-                                                ui,
-                                                &t(k::UI_TBL_KEY_MAPPING),
-                                                MutexCol::Key,
-                                                &mut self.mutex_sort,
-                                            );
-                                        });
-                                    })
-                                    .body(|mut body| {
-                                        for r in &rows {
-                                            body.row(30.0, |mut row| {
-                                                row.col(|ui| {
-                                                    let mut on =
-                                                        self.mutex_edit.iter().any(|x| x == &r.id);
-                                                    if widgets::checkbox(ui, &mut on, "").changed() {
-                                                        self.mutex_edit
-                                                            .retain(|x| x != &r.id);
-                                                        if on {
-                                                            self.mutex_edit.push(r.id.clone());
-                                                        }
-                                                    }
-                                                });
-                                                row.col(|ui| {
-                                                    ui.add(
-                                                        egui::Label::new(&r.display).truncate(),
-                                                    );
-                                                });
-                                                row.col(|ui| {
-                                                    if r.mode == "macro" {
-                                                        ui.weak(t(k::UI_OPT_MACRO));
-                                                    } else {
-                                                        ui.weak(mode_label(&r.mode));
-                                                    }
-                                                });
-                                                row.col(|ui| {
-                                                    if r.mode == "macro" || r.key.is_empty() {
-                                                        ui.weak("—");
-                                                    } else {
-                                                        ui.monospace(&r.key);
-                                                    }
-                                                });
-                                            });
+                    let list_h = (ui.available_height() - MUTEX_FOOTER_H).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("mutex_rows_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(list_h)
+                        .show(ui, |ui| {
+                            egui::Grid::new("mutex_grid")
+                                .striped(true)
+                                .num_columns(4)
+                                .min_col_width(60.0)
+                                .show(ui, |ui| {
+                                    ui.weak(t(k::UI_TBL_EXCLUSIVE));
+                                    sort_header(
+                                        ui,
+                                        &t(k::UI_TBL_NAME),
+                                        MutexCol::Name,
+                                        &mut self.mutex_sort,
+                                    );
+                                    sort_header(
+                                        ui,
+                                        &t(k::UI_TBL_TRIGGER_MODE),
+                                        MutexCol::Mode,
+                                        &mut self.mutex_sort,
+                                    );
+                                    sort_header(
+                                        ui,
+                                        &t(k::UI_TBL_KEY_MAPPING),
+                                        MutexCol::Key,
+                                        &mut self.mutex_sort,
+                                    );
+                                    ui.end_row();
+                                    for r in &rows {
+                                        let mut on = self.mutex_edit.iter().any(|x| x == &r.id);
+                                        if ui.checkbox(&mut on, "").changed() {
+                                            self.mutex_edit.retain(|x| x != &r.id);
+                                            if on {
+                                                self.mutex_edit.push(r.id.clone());
+                                            }
                                         }
-                                    });
-                            });
+                                        ui.label(&r.display);
+                                        if r.mode == "macro" {
+                                            ui.weak(t(k::UI_OPT_MACRO));
+                                        } else {
+                                            ui.weak(mode_label(&r.mode));
+                                        }
+                                        if r.mode == "macro" || r.key.is_empty() {
+                                            ui.weak("—");
+                                        } else {
+                                            ui.monospace(&r.key);
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
                         });
-                    });
                 }
-                ui.add_space(8.0);
+                ui.separator();
                 ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(
+                            egui::RichText::new(t(k::UI_BTN_SAVE_EXCLUSION))
+                                .color(egui::Color32::from_rgb(76, 175, 80)),
+                        ))
+                        .clicked()
+                    {
+                        do_save = true;
+                    }
+                    if ui.button(t(k::UI_BTN_CLOSE)).clicked() {
+                        do_close = true;
+                    }
                     ui.weak(crate::lang::tf(
                         k::MSG_MUTEX_SELECTED,
                         &[("{n}", &self.mutex_edit.len().to_string())],
                     ));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::primary_button(ui, t(k::UI_BTN_SAVE_EXCLUSION)).clicked() {
-                            do_save = true;
-                        }
-                        if widgets::secondary_button(ui, &t(k::UI_BTN_CLOSE)).clicked() {
-                            do_close = true;
-                        }
-                    });
                 });
             });
         if let Some(new_cmd) = switch_to {
@@ -1636,6 +1380,9 @@ impl ViqApp {
             self.apply_mutex_edit(&cmd);
         }
         if do_close {
+            open = false;
+        }
+        if !open {
             if self.mutex_dirty(&cmd) {
                 self.apply_mutex_edit(&cmd);
             }
@@ -1667,27 +1414,61 @@ impl ViqApp {
 
     /// Destructive-action confirmation and rename dialogs (called every frame from update, single entry point)
     pub(super) fn draw_modals(&mut self, ctx: &egui::Context) {
-        // -- Full status text (the bar only shows a short hint) --
-        if self.status_detail_open {
-            let status = self
-                .status_alert
-                .clone()
-                .unwrap_or_else(|| self.status.clone());
-            let title = t(k::UI_TTL_STATUS_DETAILS);
-            let choice = dialog_shell(
-                ctx,
-                "status_detail_modal",
-                &title,
-                460.0,
-                DialogFooter::Single(t(k::UI_BTN_CLOSE)),
-                |ui| {
-                    ui.label(egui::RichText::new(status).size(13.0).color(theme::TEXT));
-                    false
-                },
-            );
-            if choice == DialogChoice::Cancel {
-                self.status_detail_open = false;
-            }
+        if self.about_open {
+            let ver = env!("CARGO_PKG_VERSION");
+            egui::Window::new(t(k::UI_TTL_ABOUT))
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(crate::tfmt!(k::UI_APP_NAME_VER, ver)).strong());
+                    ui.add_space(4.0);
+                    ui.label(t(k::UI_HINT_APP_TAGLINE));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(t(k::UI_LBL_PRIVACY_EMAIL));
+                        ui.hyperlink_to(t(k::UI_BTN_PRIVACY_POLICY), crate::update::PRIVACY_URL);
+                        ui.label("·");
+                        ui.hyperlink_to("shmtty@qq.com", "mailto:shmtty@qq.com");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(t(k::UI_LBL_SUPPORT_DEV));
+                        ui.hyperlink_to("afdian.com/a/shmtty", "https://afdian.com/a/shmtty");
+                    });
+                    ui.add_space(4.0);
+                    ui.weak(t(k::UI_HINT_PRIVACY_LOCAL));
+                    {
+                        ui.add_space(2.0);
+                        if let Some(new_ver) = &self.latest_update {
+                            ui.horizontal(|ui| {
+                                ui.label(crate::tfmt!(k::MSG_UPDATE_AVAILABLE_SHORT, new_ver));
+                                ui.hyperlink_to(
+                                    t(k::UI_BTN_DOWNLOAD_PAGE),
+                                    crate::update::DOWNLOAD_URL,
+                                );
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.update_check_inflight,
+                                    egui::Button::new(t(k::UI_BTN_CHECK_UPDATE)),
+                                )
+                                .clicked()
+                            {
+                                self.update_check_inflight = true;
+                                spawn_update_check(&self.update_check_tx);
+                            }
+                            if self.update_check_inflight {
+                                ui.spinner();
+                            }
+                        });
+                    }
+                    ui.separator();
+                    if ui.button(t(k::UI_BTN_CLOSE)).clicked() {
+                        self.about_open = false;
+                    }
+                });
         }
 
         // -- Confirmation dialog --
@@ -1705,73 +1486,61 @@ impl ViqApp {
                     (t(k::UI_CHK_NOISE_MODEL), t(k::MSG_CONFIRM_NOISE_MODEL))
                 }
             };
-            let choice = dialog_shell(
-                ctx,
-                "confirm_modal",
-                &title,
-                400.0,
-                DialogFooter::ConfirmCancel {
-                    confirm: t(k::UI_BTN_CONFIRM),
-                    enabled: true,
-                    cancel: t(k::UI_BTN_CANCEL),
-                },
-                |ui| {
-                    ui.label(egui::RichText::new(body).size(13.0).color(theme::TEXT));
-                    false
-                },
-            );
-            match choice {
-                DialogChoice::Confirm => {
-                    self.exec_confirm(conf);
-                    self.confirm = None;
-                }
-                DialogChoice::Cancel => self.confirm = None,
-                DialogChoice::None => {}
+            let mut exec = false;
+            egui::Window::new(title)
+                .id(egui::Id::new("confirm_modal"))
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(body);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button(t(k::UI_BTN_CONFIRM)).clicked() {
+                            exec = true;
+                        }
+                        if ui.button(t(k::UI_BTN_CANCEL)).clicked() {
+                            self.confirm = None;
+                        }
+                    });
+                });
+            if exec {
+                self.exec_confirm(conf);
+                self.confirm = None;
             }
         }
         if self.group_new_open {
-            let title = t(k::UI_BTN_NEW_GROUP);
-            let mut enter = false;
-            let choice = dialog_shell(
-                ctx,
-                "new_group_modal",
-                &title,
-                380.0,
-                DialogFooter::ConfirmCancel {
-                    confirm: t(k::UI_BTN_OK),
-                    enabled: true,
-                    cancel: t(k::UI_BTN_CANCEL),
-                },
-                |ui| {
+            let mut apply = false;
+            egui::Window::new(t(k::UI_BTN_NEW_GROUP))
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(t(k::UI_LBL_GROUP_NAME));
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.new_group_name)
-                                .desired_width(220.0)
-                                .background_color(theme::FIELD_BG)
-                                .margin(egui::Margin::symmetric(8, 6)),
-                        );
+                        let resp = ui.text_edit_singleline(&mut self.new_group_name);
                         if resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            enter = true;
+                            apply = true;
                         }
                     });
-                    enter
-                },
-            );
-            match choice {
-                DialogChoice::Confirm => {
-                    let name = self.new_group_name.trim().to_string();
-                    if !name.is_empty() {
-                        self.save_new_group(&name);
-                    }
-                    self.group_new_open = false;
-                    self.new_group_name.clear();
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button(t(k::UI_BTN_OK)).clicked() {
+                            apply = true;
+                        }
+                        if ui.button(t(k::UI_BTN_CANCEL)).clicked() {
+                            self.group_new_open = false;
+                            self.new_group_name.clear();
+                        }
+                    });
+                });
+            if apply {
+                let name = self.new_group_name.trim().to_string();
+                if !name.is_empty() {
+                    self.save_new_group(&name);
                 }
-                DialogChoice::Cancel => {
-                    self.group_new_open = false;
-                    self.new_group_name.clear();
-                }
-                DialogChoice::None => {}
+                self.group_new_open = false;
+                self.new_group_name.clear();
             }
         }
         // -- Rename dialog --
@@ -1780,72 +1549,66 @@ impl ViqApp {
                 Rename::Group(_) => t(k::UI_TTL_RENAME_GROUP),
                 Rename::CommandPhrase(_) => t(k::UI_BTN_RENAME_CMD),
             };
-            let mut enter = false;
-            let choice = dialog_shell(
-                ctx,
-                "rename_modal",
-                &title,
-                380.0,
-                DialogFooter::ConfirmCancel {
-                    confirm: t(k::UI_BTN_OK),
-                    enabled: true,
-                    cancel: t(k::UI_BTN_CANCEL),
-                },
-                |ui| {
+            let mut apply = false;
+            egui::Window::new(title)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(t(k::UI_LBL_NEW_NAME));
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.rename_buf)
-                                .desired_width(220.0)
-                                .background_color(theme::FIELD_BG)
-                                .margin(egui::Margin::symmetric(8, 6)),
-                        );
+                        let resp = ui.text_edit_singleline(&mut self.rename_buf);
                         if resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            enter = true;
+                            apply = true;
                         }
                     });
-                    enter
-                },
-            );
-            match choice {
-                DialogChoice::Confirm => {
-                    let new = self.rename_buf.trim().to_string();
-                    match ren {
-                        Rename::Group(old) => self.rename_group(&old, &new),
-                        Rename::CommandPhrase(cmd) => {
-                            if !new.is_empty() {
-                                self.set_cmd_field(
-                                    &cmd,
-                                    "phrase",
-                                    serde_json::Value::String(new.clone()),
-                                );
-                                self.persist_cfg();
-                                self.status = crate::tfmt!(k::MSG_CMD_DISPLAY_RENAMED, cmd, new);
-                                self.log(&crate::tfmt!(k::MSG_CMD_RENAME_LOG, cmd, new));
-                            }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button(t(k::UI_BTN_OK)).clicked() {
+                            apply = true;
+                        }
+                        if ui.button(t(k::UI_BTN_CANCEL)).clicked() {
+                            self.rename = None;
+                        }
+                    });
+                });
+            if apply {
+                let new = self.rename_buf.trim().to_string();
+                match ren {
+                    Rename::Group(old) => self.rename_group(&old, &new),
+                    Rename::CommandPhrase(cmd) => {
+                        if !new.is_empty() {
+                            self.set_cmd_field(
+                                &cmd,
+                                "phrase",
+                                serde_json::Value::String(new.clone()),
+                            );
+                            self.persist_cfg();
+                            self.status = crate::tfmt!(k::MSG_CMD_DISPLAY_RENAMED, cmd, new);
+                            self.log(&crate::tfmt!(k::MSG_CMD_RENAME_LOG, cmd, new));
                         }
                     }
-                    self.rename = None;
                 }
-                DialogChoice::Cancel => self.rename = None,
-                DialogChoice::None => {}
+                self.rename = None;
             }
         }
         // -- Start-up fatal error box (v2-only: refusing to start when construction fails; the real reason is shown in the box) --
         if let Some(err) = self.fatal_error.clone() {
-            let title = t(k::UI_TTL_STARTUP_FAILED);
-            let choice = dialog_shell(
-                ctx,
-                "fatal_modal",
-                &title,
-                420.0,
-                DialogFooter::Single(t(k::UI_BTN_GOT_IT)),
-                |ui| {
-                    ui.colored_label(theme::DANGER, egui::RichText::new(&err).size(13.0));
-                    false
-                },
-            );
-            if choice == DialogChoice::Cancel {
+            let mut ack = false;
+            egui::Window::new(t(k::UI_TTL_STARTUP_FAILED))
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.colored_label(WARN_COLOR, egui::RichText::new(&err));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button(t(k::UI_BTN_GOT_IT)).clicked() {
+                            ack = true;
+                        }
+                    });
+                });
+            if ack {
                 self.fatal_error = None;
             }
         }

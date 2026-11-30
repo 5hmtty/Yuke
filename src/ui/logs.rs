@@ -1,14 +1,13 @@
 use super::*;
-use super::theme;
 use crate::i18n_keys::k;
 use crate::lang::t;
 
 /// Draw one trigger-log line: one entry per line, colour keyed by category only.
 pub(super) fn draw_log_row(ui: &mut egui::Ui, row: &LogRow) {
     let color = match row.kind {
-        LogKind::Warn => theme::WARNING,
-        LogKind::Note => theme::MUTED,
-        LogKind::Trigger => theme::TEXT,
+        LogKind::Warn => egui::Color32::from_rgb(196, 118, 40),
+        LogKind::Note => egui::Color32::from_rgb(150, 150, 143),
+        LogKind::Trigger => ui.visuals().text_color(),
     };
     ui.label(egui::RichText::new(&row.text).monospace().color(color));
 }

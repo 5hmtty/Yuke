@@ -136,8 +136,12 @@ pub mod k {
     pub const MSG_ENGINE_LOADING_BG: &str = "msg_engine_loading_bg";
     /// Engine loading — please wait before rebuilding the voice template
     pub const MSG_ENGINE_LOADING_BUILD: &str = "msg_engine_loading_build";
+    /// Engine loading — template build unavailable
+    pub const MSG_ENGINE_LOADING_NO_BUILD: &str = "msg_engine_loading_no_build";
     /// {msg} — engine reloaded
     pub const MSG_ENGINE_RELOADED: &str = "msg_engine_reloaded";
+    /// (engine loading/warming up — voice template build unavailable)
+    pub const MSG_ENGINE_WARMING_NO_BUILD: &str = "msg_engine_warming_no_build";
     /// Engine warming up — please wait before rebuilding the voice template
     pub const MSG_ENGINE_WARMING_WAIT: &str = "msg_engine_warming_wait";
     /// Activation gate = {v} dB
@@ -222,12 +226,16 @@ pub mod k {
     pub const MSG_REC_DELETED_LOG: &str = "msg_rec_deleted_log";
     /// Recording finished: {file} ({sec}s)
     pub const MSG_REC_DONE: &str = "msg_rec_done";
+    /// Recognition running; recording shares the mic
+    pub const MSG_REC_SHARES_MIC: &str = "msg_rec_shares_mic";
     /// Recognition started
     pub const MSG_RECOGNITION_STARTED: &str = "msg_recognition_started";
     /// Recognition stopped
     pub const MSG_RECOGNITION_STOPPED: &str = "msg_recognition_stopped";
     /// Recognition stopped (recording saved)
     pub const MSG_RECOGNITION_STOPPED_SAVED: &str = "msg_recognition_stopped_saved";
+    /// ● Recording… {elapsed}s — say "{phrase}"
+    pub const MSG_RECORDING_ELAPSED: &str = "msg_recording_elapsed";
     /// Recording "{cmd}"… (say the word once)
     pub const MSG_RECORDING_IN_PROGRESS: &str = "msg_recording_in_progress";
     /// Re-entry policy set to {mode}
@@ -266,10 +274,14 @@ pub mod k {
     pub const MSG_TEMPLATE_BUILDING: &str = "msg_template_building";
     /// Building all voice templates in background ({n_cmds} commands, {n_recs} recordings, encoding)…
     pub const MSG_TEMPLATE_BUILDING_ALL: &str = "msg_template_building_all";
+    /// Generating voice template…
+    pub const MSG_TEMPLATE_BUILDING_SHORT: &str = "msg_template_building_short";
     /// Voice template building — please wait before starting recognition
     pub const MSG_TEMPLATE_BUILDING_WAIT_START: &str = "msg_template_building_wait_start";
     /// A voice template build is already running — please wait for it
     pub const MSG_TEMPLATE_BUSY: &str = "msg_template_busy";
+    /// Another template build is running
+    pub const MSG_TEMPLATE_BUSY_OTHER: &str = "msg_template_busy_other";
     /// {msg}; new voice template will be reloaded automatically once the engine finishes…
     pub const MSG_TEMPLATE_RELOAD_PENDING: &str = "msg_template_reload_pending";
     /// Voice template update
@@ -288,7 +300,7 @@ pub mod k {
     pub const MSG_UPDATE_LATEST: &str = "msg_update_latest";
     /// Voice toggle changed
     pub const MSG_VOICE_TOGGLE_CHANGED: &str = "msg_voice_toggle_changed";
-    /// ⚠ No usable Chinese font found; UI text may show as boxes
+    /// ⚠ Chinese font not found on this system; UI text may show as boxes — contact the developer for a build with bundled fonts.
     pub const MSG_WARN_FONT_MISSING: &str = "msg_warn_font_missing";
     /// ⚠ No command enabled yet — recognition will produce no output. Add a command on the Commands tab and build its voice template.
     pub const MSG_WARN_NO_ENABLED: &str = "msg_warn_no_enabled";
@@ -304,12 +316,8 @@ pub mod k {
     pub const UI_BADGE_TEMPLATE_MISSING: &str = "ui_badge_template_missing";
     /// ● Voice template ready
     pub const UI_BADGE_TEMPLATE_READY: &str = "ui_badge_template_ready";
-    /// 语键
-    pub const UI_BRAND_MARK: &str = "ui_brand_mark";
     /// ＋ Add action
     pub const UI_BTN_ADD_ACTION: &str = "ui_btn_add_action";
-    /// Back
-    pub const UI_BTN_BACK: &str = "ui_btn_back";
     /// Cancel
     pub const UI_BTN_CANCEL: &str = "ui_btn_cancel";
     /// Capture key
@@ -332,8 +340,6 @@ pub mod k {
     pub const UI_BTN_DELETE: &str = "ui_btn_delete";
     /// Delete group
     pub const UI_BTN_DELETE_GROUP: &str = "ui_btn_delete_group";
-    /// Details
-    pub const UI_BTN_DETAILS: &str = "ui_btn_details";
     /// Download page
     pub const UI_BTN_DOWNLOAD_PAGE: &str = "ui_btn_download_page";
     /// Edit
@@ -414,20 +420,14 @@ pub mod k {
     pub const UI_HDR_EXPERIMENTAL: &str = "ui_hdr_experimental";
     /// General
     pub const UI_HDR_GENERAL: &str = "ui_hdr_general";
-    /// Voice & keys
+    /// Keys
     pub const UI_HDR_KEYS: &str = "ui_hdr_keys";
     /// Recognition
     pub const UI_HDR_RECOGNITION: &str = "ui_hdr_recognition";
     /// Continuous voice-command-to-key tool. Speak a word, press a key.
     pub const UI_HINT_APP_TAGLINE: &str = "ui_hint_app_tagline";
-    /// Manage pronunciations and key mappings
-    pub const UI_HINT_CMDS_SUBTITLE: &str = "ui_hint_cmds_subtitle";
     /// Input-mapping tool: follow the target game's terms of service — account risk is yours. Sends standard keyboard events only; no memory reading, no injection.
     pub const UI_HINT_DISCLAIMER_KEYS: &str = "ui_hint_disclaimer_keys";
-    /// No commands yet. Use "New command" to start.
-    pub const UI_HINT_EMPTY_CMDS: &str = "ui_hint_empty_cmds";
-    /// No triggers yet
-    pub const UI_HINT_EMPTY_LOG: &str = "ui_hint_empty_log";
     /// manual gate is the starting point
     pub const UI_HINT_GATE_MANUAL_START: &str = "ui_hint_gate_manual_start";
     /// Activation gate: -75 to -15 (blank = -50)
@@ -480,8 +480,6 @@ pub mod k {
     pub const UI_HINT_REFRACTORY: &str = "ui_hint_refractory";
     /// Faster feels snappier; slower is more accurate. Restart to apply; templates rebuild automatically.
     pub const UI_HINT_RESPONSIVENESS: &str = "ui_hint_responsiveness";
-    /// Audio, recognition and appearance
-    pub const UI_HINT_SETTINGS_SUBTITLE: &str = "ui_hint_settings_subtitle";
     /// Presses the key once on trigger
     pub const UI_HINT_TAP: &str = "ui_hint_tap";
     /// Key-down duration (ms)
@@ -500,8 +498,6 @@ pub mod k {
     pub const UI_LBL_AEC: &str = "ui_lbl_aec";
     /// Command
     pub const UI_LBL_CMD: &str = "ui_lbl_cmd";
-    /// Commands
-    pub const UI_LBL_COMMAND_LIST: &str = "ui_lbl_command_list";
     /// Game window:
     pub const UI_LBL_GAME_WINDOW: &str = "ui_lbl_game_window";
     /// Activation gate (dB):
@@ -512,11 +508,11 @@ pub mod k {
     pub const UI_LBL_GROUP_NAME: &str = "ui_lbl_group_name";
     /// Repeat interval:
     pub const UI_LBL_HOLD_REPEAT: &str = "ui_lbl_hold_repeat";
-    /// Key overlay
+    /// Key HUD
     pub const UI_LBL_HUD: &str = "ui_lbl_hud";
-    /// Edit overlay
+    /// Edit HUD
     pub const UI_LBL_HUD_EDIT: &str = "ui_lbl_hud_edit";
-    /// Overlay opacity:
+    /// HUD opacity:
     pub const UI_LBL_HUD_OPACITY: &str = "ui_lbl_hud_opacity";
     /// Key mapping:
     pub const UI_LBL_KEY_MAPPING: &str = "ui_lbl_key_mapping";
@@ -550,24 +546,24 @@ pub mod k {
     pub const UI_LBL_REENTRY: &str = "ui_lbl_reentry";
     /// Refractory (s):
     pub const UI_LBL_REFRACTORY: &str = "ui_lbl_refractory";
+    /// Fast
+    pub const UI_LBL_RESP_FAST: &str = "ui_lbl_resp_fast";
+    /// Slow
+    pub const UI_LBL_RESP_SLOW: &str = "ui_lbl_resp_slow";
     /// Responsiveness
     pub const UI_LBL_RESPONSIVENESS: &str = "ui_lbl_responsiveness";
-    /// Loading
-    pub const UI_LBL_STATE_LOADING: &str = "ui_lbl_state_loading";
+    /// 🗣 Speaking
+    pub const UI_LBL_SPEAKING: &str = "ui_lbl_speaking";
     /// Not running
     pub const UI_LBL_STATE_NOT_RUNNING: &str = "ui_lbl_state_not_running";
     /// Paused
     pub const UI_LBL_STATE_PAUSED: &str = "ui_lbl_state_paused";
     /// Recognizing
     pub const UI_LBL_STATE_RECOGNIZING: &str = "ui_lbl_state_recognizing";
-    /// Attention needed
-    pub const UI_LBL_STATUS_ATTENTION: &str = "ui_lbl_status_attention";
     /// Fired {n} · {k} enabled · {r} rejected
     pub const UI_LBL_SUMMARY: &str = "ui_lbl_summary";
     /// Support the developer:
     pub const UI_LBL_SUPPORT_DEV: &str = "ui_lbl_support_dev";
-    /// Theme color:
-    pub const UI_LBL_THEME_COLOR: &str = "ui_lbl_theme_color";
     /// Trigger log:
     pub const UI_LBL_TRIGGER_LOG: &str = "ui_lbl_trigger_log";
     /// Trigger mode:
@@ -588,8 +584,6 @@ pub mod k {
     pub const UI_OPT_DISABLED: &str = "ui_opt_disabled";
     /// Enrolled
     pub const UI_OPT_ENROLLED: &str = "ui_opt_enrolled";
-    /// Follow system
-    pub const UI_OPT_FOLLOW_SYSTEM: &str = "ui_opt_follow_system";
     /// Hold to pause
     pub const UI_OPT_HOLD_PAUSE: &str = "ui_opt_hold_pause";
     /// Keep held
@@ -636,10 +630,6 @@ pub mod k {
     pub const UI_OPT_TAP: &str = "ui_opt_tap";
     /// Toggle press
     pub const UI_OPT_TOGGLE_PRESS: &str = "ui_opt_toggle_press";
-    /// Collapse sidebar
-    pub const UI_SIDEBAR_COLLAPSE: &str = "ui_sidebar_collapse";
-    /// Expand sidebar
-    pub const UI_SIDEBAR_EXPAND: &str = "ui_sidebar_expand";
     /// Commands
     pub const UI_TAB_CMDS: &str = "ui_tab_cmds";
     /// Home
@@ -670,7 +660,7 @@ pub mod k {
     pub const UI_TBL_TIME: &str = "ui_tbl_time";
     /// Trigger mode
     pub const UI_TBL_TRIGGER_MODE: &str = "ui_tbl_trigger_mode";
-    /// About
+    /// About Yuke
     pub const UI_TTL_ABOUT: &str = "ui_ttl_about";
     /// Command "{phrase}"
     pub const UI_TTL_CMD: &str = "ui_ttl_cmd";
@@ -688,8 +678,6 @@ pub mod k {
     pub const UI_TTL_RENAME_GROUP: &str = "ui_ttl_rename_group";
     /// Startup failed
     pub const UI_TTL_STARTUP_FAILED: &str = "ui_ttl_startup_failed";
-    /// Status details
-    pub const UI_TTL_STATUS_DETAILS: &str = "ui_ttl_status_details";
     /// Text edit — {phrase}
     pub const UI_TTL_TEXT_EDIT: &str = "ui_ttl_text_edit";
 }

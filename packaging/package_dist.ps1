@@ -80,9 +80,6 @@ if (Test-Path (Join-Path $Root "assets\licenses")) {
 if (Test-Path (Join-Path $Root "assets\fonts\OFL.txt")) {
     Copy-Item (Join-Path $Root "assets\fonts\OFL.txt") (Join-Path $LicDir "Inter-OFL.txt") -Force
 }
-if (Test-Path (Join-Path $Root "assets\fonts\OFL-LXGWWenKai.txt")) {
-    Copy-Item (Join-Path $Root "assets\fonts\OFL-LXGWWenKai.txt") (Join-Path $LicDir "LXGWWenKai-OFL.txt") -Force
-}
 
 # ── yuke.pak: model (encoders) + assets (veto-layer models), plaintext payload ──
 $PakSrc = Join-Path $env:TEMP ("yuke_pak_src_" + [guid]::NewGuid().ToString("N").Substring(0, 8))

@@ -15,87 +15,60 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// Load a system Chinese font as fallback (egui's default fonts carry no CJK glyphs, so they render as blank boxes).
-/// Priority: Microsoft YaHei (smooth UI face, TTC index 0) -> SimHei -> SimSun
+/// Priority: SimHei (single-face TTF, the most reliably parsed) -> Microsoft YaHei (TTC, index 0) -> SimSun
 /// Missing-Chinese-font flag (set true at the start of setup_chinese_fonts, cleared once a font loads)
 pub static FONT_MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn setup_chinese_fonts(ctx: &egui::Context) {
     FONT_MISSING.store(true, std::sync::atomic::Ordering::Relaxed);
     let candidates = [
-        "C:\\Windows\\Fonts\\msyh.ttc",   // Microsoft YaHei (bundled since Windows 7)
         "C:\\Windows\\Fonts\\simhei.ttf", // SimHei
+        "C:\\Windows\\Fonts\\msyh.ttc",   // Microsoft YaHei (bundled since Windows 7)
         "C:\\Windows\\Fonts\\simsun.ttc", // SimSun
     ];
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "inter".to_owned(),
-        Arc::new(egui::FontData::from_static(include_bytes!(
-            "../assets/fonts/Inter-Medium.ttf"
-        ))),
-    );
-    fonts.font_data.insert(
-        "wordmark".to_owned(),
-        Arc::new(egui::FontData::from_static(include_bytes!(
-            "../assets/fonts/YukeWordmark.ttf"
-        ))),
-    );
-    let mut has_cjk = false;
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "chinese".to_owned(),
                 Arc::new(egui::FontData::from_owned(bytes)),
             );
-            has_cjk = true;
-            break;
+            // Symbol fallback: SimHei (GBK) lacks circled symbols such as U+24D8, so Segoe UI Symbol fills the gap
+            if let Ok(sym) = std::fs::read("C:/Windows/Fonts/seguisym.ttf") {
+                fonts.font_data.insert(
+                    "symbol".to_owned(),
+                    Arc::new(egui::FontData::from_owned(sym)),
+                );
+            }
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts
+                    .families
+                    .entry(fam.clone())
+                    .or_default()
+                    .push("chinese".to_owned());
+                fonts
+                    .families
+                    .entry(fam)
+                    .or_default()
+                    .push("symbol".to_owned());
+            }
+            ctx.set_fonts(fonts);
+            FONT_MISSING.store(false, std::sync::atomic::Ordering::Relaxed);
+            return;
         }
     }
-    // Symbol fallback: SimHei (GBK) lacks circled symbols such as U+24D8, so Segoe UI Symbol fills the gap
-    let has_symbol = if let Ok(sym) = std::fs::read("C:/Windows/Fonts/seguisym.ttf") {
-        fonts.font_data.insert(
-            "symbol".to_owned(),
-            Arc::new(egui::FontData::from_owned(sym)),
-        );
-        true
-    } else {
-        false
-    };
-    let proportional = fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default();
-    proportional.insert(0, "inter".to_owned());
-    if has_cjk {
-        proportional.push("chinese".to_owned());
-    }
-    if has_symbol {
-        proportional.push("symbol".to_owned());
-    }
-    // Keep the default monospace face first: log lines rely on fixed-width text.
-    let monospace = fonts
-        .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default();
-    if has_cjk {
-        monospace.push("chinese".to_owned());
-    }
-    if has_symbol {
-        monospace.push("symbol".to_owned());
-    }
-    fonts.families.insert(
-        egui::FontFamily::Name("wordmark".into()),
-        vec!["wordmark".to_owned()],
-    );
-    ctx.set_fonts(fonts);
-    FONT_MISSING.store(!has_cjk, std::sync::atomic::Ordering::Relaxed);
-    if !has_cjk {
-        eprintln!("warning: no Chinese font found (checked msyh.ttc/simhei.ttf/simsun.ttc)");
-    }
+    eprintln!("warning: no Chinese font found (checked simhei.ttf/msyh.ttc/simsun.ttc)");
 }
 
 fn window_title() -> String {
     t(k::UI_APP_NAME).to_string()
 }
+
+const WARN_COLOR: egui::Color32 = egui::Color32::from_rgb(230, 90, 90);
+
+const LABEL_VOICE_TOGGLE: &str = k::UI_LBL_VOICE_TOGGLE;
+/// Home: key toggle (paired with the voice toggle)
+const LABEL_KEY_TOGGLE: &str = k::UI_LBL_KEY_TOGGLE;
 
 fn settings_path() -> PathBuf {
     crate::config_path("settings.json")
@@ -109,17 +82,14 @@ fn groups_path() -> PathBuf {
 mod dialogs;
 mod logs;
 mod pages;
-mod theme;
-mod widgets;
 
 // -- Tabs --
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
-    Home,
-    Pron,
-    Settings,
-    About,
+    Home,     // Tab 1: Home
+    Pron,     // Tab 2: Commands
+    Settings, // Tab 3: Settings
 }
 
 const IDENT_FWD_LEVELS: [f64; 5] = [0.0, 0.02, 0.04, 0.08, 0.13];
@@ -157,8 +127,6 @@ struct Settings {    hotkey: String,             // Key toggle hotkey (e.g. "CTR
     // default) 1 = hold to pause (hold pauses, release resumes) 2 = hold to input (hold enables, release pauses)
     update_check_enabled: bool,
     language: String, // UI language ID (lang/<ID>.txt; CN by default; hot-switched from the settings dropdown)
-    /// Custom accent colour; None = follow the Windows accent.
-    accent: Option<[u8; 3]>,
     /// Key-state HUD (semi-transparent click-through keycaps).
     hud_enabled: bool,
     /// HUD edit mode: drag to move, corners/edges to resize. Runtime-only (never restored as true).
@@ -191,7 +159,6 @@ impl Default for Settings {
             hotkey_mode: 0,
             update_check_enabled: true,
             language: crate::lang::DEFAULT_LANG.to_string(),
-            accent: None,
             hud_enabled: false,
             hud_edit: false,
             hud_opacity: 0.72,
@@ -225,28 +192,6 @@ fn load_settings() -> (Settings, serde_json::Value) {
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| serde_json::json!({}));
     (settings_from_raw(&raw), raw)
-}
-
-/// Accept either `[r, g, b]` or `"#RRGGBB"` in settings.json.
-fn parse_accent(v: &serde_json::Value) -> Option<[u8; 3]> {
-    if let Some(a) = v.as_array() {
-        if a.len() == 3 {
-            let rgb: Vec<u8> = a
-                .iter()
-                .filter_map(|x| x.as_u64().map(|n| n.min(255) as u8))
-                .collect();
-            if rgb.len() == 3 {
-                return Some([rgb[0], rgb[1], rgb[2]]);
-            }
-        }
-        return None;
-    }
-    let s = v.as_str()?.trim_start_matches('#');
-    if s.len() != 6 {
-        return None;
-    }
-    let n = u32::from_str_radix(s, 16).ok()?;
-    Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
 }
 
 fn settings_from_raw(raw: &serde_json::Value) -> Settings {
@@ -324,7 +269,6 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
         update_check_enabled: g("update_check_enabled")
             .and_then(|x| x.as_bool())
             .unwrap_or(true),
-        accent: g("accent").and_then(parse_accent),
         hud_enabled: g("hud_enabled").and_then(|x| x.as_bool()).unwrap_or(false),
         hud_edit: false,
         hud_opacity: g("hud_opacity")
@@ -405,7 +349,7 @@ pub(super) fn sort_header<K: Copy + PartialEq>(
     state: &mut Option<(K, bool)>,
 ) {
     let resp = ui
-        .add(egui::Label::new(egui::RichText::new(text).weak().size(12.0)).sense(egui::Sense::click()))
+        .add(egui::Label::new(egui::RichText::new(text).weak()).sense(egui::Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.clicked() {
         *state = match *state {
@@ -596,7 +540,14 @@ fn engine_input_fingerprint_of(model_dir: &str, voice_toggle_cmd: &str) -> u64 {
     h.finish()
 }
 
+enum ProtoKind {
+    /// Single-command update: re-encode only that command's recordings and replace only its entry in embed_proto_v2.json
+    Single(String),
+    Full,
+}
+
 struct ProtoJob {
+    kind: ProtoKind,
     rx: std::sync::mpsc::Receiver<anyhow::Result<String>>,
 }
 
@@ -619,7 +570,6 @@ pub(super) struct LogRow {
 
 pub struct ViqApp {
     tab: Tab,
-    sidebar_collapsed: bool,
     model_dir: String,
 
     // Capture (home-page master switch = ctx Some/None; enabled_flag = pause/resume of triggering, shared with the hotkey)
@@ -658,8 +608,6 @@ pub struct ViqApp {
     logged_debug: usize,
     logged_energy: usize,
     status: String,
-    /// Persistent warning currently shown in the status bar (details dialog reads it).
-    status_alert: Option<String>,
     log_file: Option<std::fs::File>,
 
     // Command configuration (commands.json edit buffer; changes are written immediately and rebuild the pipeline)
@@ -722,7 +670,7 @@ pub struct ViqApp {
     pron_new: bool, // The edit dialog is in create mode (pron_open is None and the command is not yet persisted)
     pron_new_focus: bool, // In create mode, request focus for the name field on the first frame only
     group_switch_armed: Option<String>, // Armed target for the double-click confirmation while the group state is dirty
-    status_detail_open: bool,           // Full status text dialog (runtime only)
+    about_open: bool,                   // About dialog flag (runtime only, never persisted)
     add_phrase: String,
 
     // Groups (`<exe dir>/config/groups.json`: {"active","groups"})
@@ -754,15 +702,6 @@ pub struct ViqApp {
     /// HUD window thread (None = disabled or failed to start).
     #[cfg_attr(test, allow(dead_code))]
     hud: Option<crate::hud::HudHandle>,
-    /// Watches the Windows accent colour; the UI thread applies the palette.
-    #[cfg_attr(test, allow(dead_code))]
-    accent_watch: Option<crate::accent::Watcher>,
-    /// Last palette read from Windows (restored when the user switches back to "follow system").
-    last_system_accent: crate::accent::AccentPalette,
-    /// Custom accent changed live; persist once the picker drag ends.
-    accent_dirty: bool,
-    /// The egui style is applied on the first frame (after eframe has initialised its own style).
-    theme_ready: bool,
 }
 
 impl ViqApp {
@@ -816,7 +755,6 @@ impl ViqApp {
         let (update_check_tx, update_check_rx) = std::sync::mpsc::channel();
         let mut app = ViqApp {
             tab: Tab::Home,
-            sidebar_collapsed: false,
             model_dir: model_dir.to_string(),
             ctx: None,
             enabled_flag: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -842,7 +780,6 @@ impl ViqApp {
             logged_debug: 0,
             logged_energy: 0,
             status: String::new(),
-            status_alert: None,
             log_file: None,
             cfg,
             cfg_path,
@@ -888,7 +825,7 @@ impl ViqApp {
             pron_new: false,
             pron_new_focus: false,
             group_switch_armed: None,
-            status_detail_open: false,
+            about_open: false,
             add_phrase: String::new(),
             groups,
             active_group,
@@ -912,10 +849,6 @@ impl ViqApp {
             auto_update_launched: false,
             auto_update_at: None,
             hud: None,
-            accent_watch: None,
-            last_system_accent: crate::accent::fallback(),
-            accent_dirty: false,
-            theme_ready: false,
         };
         app.log_file = {
             let logs = crate::user_data_dir().join("logs");
@@ -1402,7 +1335,10 @@ impl ViqApp {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        self.proto_job = Some(ProtoJob { rx });
+        self.proto_job = Some(ProtoJob {
+            kind: ProtoKind::Single(cmd.to_string()),
+            rx,
+        });
         let model_dir = self.model_dir.clone();
         let owned = cmd.to_string();
         let msg = crate::tfmt!(k::MSG_TEMPLATE_UPDATED, owned, n);
@@ -1449,7 +1385,10 @@ impl ViqApp {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        self.proto_job = Some(ProtoJob { rx });
+        self.proto_job = Some(ProtoJob {
+            kind: ProtoKind::Full,
+            rx,
+        });
         let model_dir = self.model_dir.clone();
         let msg = crate::tfmt!(k::MSG_TEMPLATE_UPDATED_ALL, n_cmds, n_recs);
         let gate = self.current_gate(); // Drift pinning and auto mode: the template gate uses the gate in force (including a handed-over one)
@@ -1852,8 +1791,8 @@ impl ViqApp {
             self.tap_hold_for = None;
             self.rec_list.clear();
         }
-        // If the macro page is editing the deleted command, close it too (macro_edit_page also
-        // self-guards on a missing cfg entry; this explicit cleanup prevents leftovers)
+        // If the standalone macro editor is editing the deleted command, close it too (draw_macro_editor also self-guards
+        // on a missing cfg entry; this explicit cleanup prevents leftovers while the window is open)
         if self.macro_editor_open.as_deref() == Some(name) {
             self.macro_editor_open = None;
             self.macro_edit_for = None;
@@ -2341,14 +2280,6 @@ impl ViqApp {
             serde_json::json!(s.update_check_enabled),
         );
         o.insert("language".into(), serde_json::json!(s.language));
-        match s.accent {
-            Some(c) => {
-                o.insert("accent".into(), serde_json::json!([c[0], c[1], c[2]]));
-            }
-            None => {
-                o.remove("accent");
-            }
-        }
         o.insert("hud_enabled".into(), serde_json::json!(s.hud_enabled));
         o.insert("hud_opacity".into(), serde_json::json!(s.hud_opacity));
         o.insert(
@@ -2458,7 +2389,7 @@ impl ViqApp {
         }
     }
 
-    fn auto_update_frame(&mut self, ctx: &egui::Context) {
+    fn auto_update_frame(&mut self) {
         while let Ok(outcome) = self.update_check_rx.try_recv() {
             let manual = std::mem::take(&mut self.update_check_inflight);
             match outcome {
@@ -2492,7 +2423,7 @@ impl ViqApp {
             None => self.auto_update_at = Some(std::time::Instant::now()),
             Some(t) if t.elapsed() >= std::time::Duration::from_secs(3) => {
                 self.auto_update_launched = true;
-                spawn_update_check(&self.update_check_tx, ctx);
+                spawn_update_check(&self.update_check_tx);
             }
             Some(_) => {}
         }
@@ -2529,20 +2460,6 @@ impl eframe::App for ViqApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(w) = &self.accent_watch {
-            if let Some(p) = w.changed() {
-                self.last_system_accent = p;
-                // A custom accent wins over later system changes.
-                if self.settings.accent.is_none() {
-                    theme::set_accent(p);
-                    theme::install(ctx);
-                }
-            }
-        }
-        if !self.theme_ready {
-            theme::install(ctx);
-            self.theme_ready = true;
-        }
         self.window_frame_housekeeping(ctx);
         if crate::single_instance::poll_show_request() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)); // Restore a minimised window first
@@ -2550,7 +2467,7 @@ impl eframe::App for ViqApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus); // Foreground rights were already granted by the second instance via ASFW_ANY
             self.log(&t(k::MSG_SECOND_LAUNCH));
         }
-        self.auto_update_frame(ctx);
+        self.auto_update_frame();
         // "Start recognition automatically at launch" (settings-page general group, off by default): fires once on the first frame,
         // along exactly the same path as the home page's "Start recognition" (loads the engine in the background, never freezing the UI)
         if self.auto_start_pending && !self.proto_busy() && !self.warming {
@@ -2598,42 +2515,26 @@ impl eframe::App for ViqApp {
         }
         self.update_logs();
         self.draw_modals(ctx);
+        self.draw_edit_popup(ctx);
+        self.draw_macro_editor(ctx);
         self.draw_mutex_editor(ctx);
 
-        egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(28.0)
-            .resizable(false)
-            .frame(theme::status_frame())
-            .show(ctx, |ui| self.draw_status_bar(ui));
-        self.draw_sidebar(ctx);
-        egui::CentralPanel::default()
-            .frame(theme::page_frame())
-            .show(ctx, |ui| match self.tab {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.tab_bar(ui);
+            match self.tab {
                 Tab::Home => self.tab_home(ui),
                 Tab::Pron => self.tab_pron(ui),
                 Tab::Settings => self.tab_settings(ui),
-                Tab::About => self.tab_about(ui),
-            });
+            }
+        });
 
-        // The colour picker edits live; write once the drag is over instead of every frame.
-        if self.accent_dirty && !ctx.input(|i| i.pointer.any_down()) {
-            self.accent_dirty = false;
-            self.persist_settings();
-        }
-
-        // Only poll the engine while it is doing something. The update-check
-        // thread wakes the UI through its own Context when a result arrives.
-        let busy = self.ctx.is_some()
-            || self.capture_job != CaptureJob::None
-            || self.warming
-            || self.proto_busy();
-        if busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        // Refresh the encryption state while the engine loads (stream creation on the UI thread is snappier once ready); 100 ms is enough normally
+        let refresh = if self.capture_job != CaptureJob::None {
+            50
         } else {
-            // Slow heartbeat: poll the second-instance signal without redrawing
-            // the whole window at the engine frame rate.
-            ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        }
+            100
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(refresh));
     }
 }
 
@@ -2672,16 +2573,11 @@ fn write_json_atomic(path: &std::path::Path, content: &str) -> std::io::Result<(
     }
 }
 
-fn spawn_update_check(
-    tx: &std::sync::mpsc::Sender<anyhow::Result<Option<String>>>,
-    ctx: &egui::Context,
-) {
+fn spawn_update_check(tx: &std::sync::mpsc::Sender<anyhow::Result<Option<String>>>) {
     let tx = tx.clone();
-    let ctx = ctx.clone();
     std::thread::spawn(move || {
         let out = crate::update::check_for_update(env!("CARGO_PKG_VERSION"));
         let _ = tx.send(out);
-        ctx.request_repaint();
     });
 }
 
@@ -3029,18 +2925,6 @@ fn egui_key_name(key: egui::Key) -> Option<&'static str> {
 
 pub fn run(model_dir: &str, warnings: &[String]) {
     let mut app = ViqApp::new(model_dir);
-    if let Some(w) = crate::accent::start_watcher() {
-        if let Some(p) = w.wait_initial(std::time::Duration::from_millis(80)) {
-            app.last_system_accent = p;
-            if app.settings.accent.is_none() {
-                theme::set_accent(p);
-            }
-        }
-        app.accent_watch = Some(w);
-    }
-    if let Some(rgb) = app.settings.accent {
-        theme::set_accent(crate::accent::from_accent(rgb));
-    }
     app.spawn_aec_probe();
     if let Some(first) = warnings.first() {
         app.status = first.clone();
@@ -3099,7 +2983,6 @@ pub fn run(model_dir: &str, warnings: &[String]) {
         options,
         Box::new(move |cc| {
             setup_chinese_fonts(&cc.egui_ctx);
-            theme::install(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     ) {
@@ -3461,7 +3344,10 @@ mod tests {
             "pronunciation templates updated (__probe__, 2 recordings)".into(),
         ))
         .unwrap();
-        app.proto_job = Some(ProtoJob { rx });
+        app.proto_job = Some(ProtoJob {
+            kind: ProtoKind::Single("__probe__".into()),
+            rx,
+        });
         app.poll_proto_job();
         assert!(
             app.proto_job.is_none(),
@@ -3480,7 +3366,10 @@ mod tests {
         // 2) Failure -> error message, no engine operation
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Err(anyhow::anyhow!("encoding failed"))).unwrap();
-        app.proto_job = Some(ProtoJob { rx });
+        app.proto_job = Some(ProtoJob {
+            kind: ProtoKind::Full,
+            rx,
+        });
         app.poll_proto_job();
         assert!(app.proto_job.is_none());
         assert!(
@@ -4092,10 +3981,8 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(frame, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                app.macro_edit_page(ui);
-            });
+        let _ = ctx.run(frame, |_c| {
+            app.draw_macro_editor(&ctx);
         });
         assert_eq!(
             app.macro_edit.len(),
@@ -4191,10 +4078,8 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(frame2, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                app.pron_edit_page(ui);
-            });
+        let _ = ctx.run(frame2, |_c| {
+            app.draw_edit_popup(&ctx);
         });
         // 4) Deleting cmd2 -> leftover references elsewhere (cmd1's list) are cleaned up; if the panel is editing it, the panel closes
         app.mutex_editor_open = Some("cmd2".into());
@@ -4264,85 +4149,6 @@ mod tests {
         assert!(
             app.mutex_set_of("cmd3").is_empty(),
             "cmd3 has nothing checked; no mutex should appear out of nowhere"
-        );
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn rename_dialog_auto_sizes_to_content() {
-        let dir = "PROBE_TEST_DIR_DIALOG_SIZE";
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir).unwrap();
-        let mut app = ViqApp::new(dir);
-        app.stop_hotkey_thread();
-        app.hotkey_manager = None;
-        app.rename = Some(Rename::CommandPhrase("cmd1".into()));
-        app.rename_buf = "cmd1".into();
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
-        for _ in 0..3 {
-            let frame = egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            };
-            let _ = ctx.run(frame, |ctx| app.draw_modals(ctx));
-        }
-        let rect = ctx
-            .memory(|m| m.area_rect(egui::Id::new("rename_modal")))
-            .expect("rename dialog area");
-        assert!(
-            rect.height() < 260.0,
-            "rename dialog must auto-size to its content, got height {}",
-            rect.height()
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn right_click_on_blank_edit_page_leaves_editor() {
-        let dir = "PROBE_TEST_DIR_EDIT_RCLICK";
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir).unwrap();
-        let mut app = ViqApp::new(dir);
-        app.stop_hotkey_thread();
-        app.hotkey_manager = None;
-        app.cfg = serde_json::json!({"commands": {
-            "cmd1": {"enabled": true, "key": "W", "phrase": "前"},
-        }});
-        app.pron_open = Some("cmd1".into());
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 660.0));
-        let pos = egui::pos2(250.0, 620.0);
-        let mut press = egui::RawInput {
-            screen_rect: Some(screen),
-            ..Default::default()
-        };
-        press.events.push(egui::Event::PointerMoved(pos));
-        press.events.push(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Secondary,
-            pressed: true,
-            modifiers: egui::Modifiers::default(),
-        });
-        let _ = ctx.run(press, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| app.pron_edit_page(ui));
-        });
-        let mut release = egui::RawInput {
-            screen_rect: Some(screen),
-            ..Default::default()
-        };
-        release.events.push(egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Secondary,
-            pressed: false,
-            modifiers: egui::Modifiers::default(),
-        });
-        let _ = ctx.run(release, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| app.pron_edit_page(ui));
-        });
-        assert!(
-            app.pron_open.is_none(),
-            "right-clicking blank page space must leave the editor"
         );
         std::fs::remove_dir_all(dir).ok();
     }
