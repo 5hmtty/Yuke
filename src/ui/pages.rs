@@ -1140,7 +1140,9 @@ impl ViqApp {
 
                         ui.label(t(k::UI_LBL_HUD_OPACITY));
                         ui.horizontal(|ui| {
-                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            // Align with the other controls in this column (a checkbox needs the
+                            // icon inset, a slider does not); the value sits to the right.
+                            ui.spacing_mut().slider_width = 160.0;
                             let mut op = self.settings.hud_opacity;
                             let resp = ui.add(
                                 egui::Slider::new(&mut op, 0.3..=0.9).show_value(false),
@@ -1152,6 +1154,14 @@ impl ViqApp {
                             if resp.drag_stopped() || resp.clicked() {
                                 self.persist_settings();
                             }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.0}%",
+                                    self.settings.hud_opacity * 100.0
+                                ))
+                                .size(12.0)
+                                .color(ui.visuals().weak_text_color()),
+                            );
                         });
                         ui.end_row();
 
@@ -1273,10 +1283,6 @@ impl ViqApp {
                         // Response speed: a drag bar with four discrete steps (plus 0).
                         ui.label(t(k::UI_LBL_RESPONSIVENESS));
                         ui.horizontal(|ui| {
-                            let font = egui::FontId::proportional(13.0);
-                            let txt_fast = t(k::UI_LBL_RESP_FAST);
-                            let txt_slow = t(k::UI_LBL_RESP_SLOW);
-                            let gap = 12.0_f32;
                             let (tw, th) = (160.0_f32, 20.0_f32);
                             let hpad = 5.0_f32;
                             let (rect, resp) = ui.allocate_exact_size(
@@ -1326,20 +1332,6 @@ impl ViqApp {
                                     egui::CornerRadius::same(2),
                                     vis.widgets.active.bg_fill,
                                 );
-                                p.text(
-                                    egui::pos2(rect.left() - gap, mid),
-                                    egui::Align2::RIGHT_CENTER,
-                                    txt_fast.clone(),
-                                    font.clone(),
-                                    vis.weak_text_color(),
-                                );
-                                p.text(
-                                    egui::pos2(rect.right() + gap, mid),
-                                    egui::Align2::LEFT_CENTER,
-                                    txt_slow.clone(),
-                                    font.clone(),
-                                    vis.weak_text_color(),
-                                );
                             }
                             if resp.dragged() || resp.clicked() {
                                 if let Some(pos) = resp.interact_pointer_pos() {
@@ -1353,6 +1345,15 @@ impl ViqApp {
                                 self.status = t(k::MSG_SAVED_RESTART_REBUILD);
                             }
                             resp.on_hover_text(t(k::UI_HINT_RESPONSIVENESS));
+                            // Value sits where the old "slow" label was; the track keeps its place.
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.0} ms",
+                                    self.settings.ident_fwd_sec * 1000.0
+                                ))
+                                .size(12.0)
+                                .color(ui.visuals().weak_text_color()),
+                            );
                         });
                         ui.end_row();
                         ui.label(t(k::UI_CHK_NONVOICE_REJECT));

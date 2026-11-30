@@ -546,10 +546,6 @@ pub mod k {
     pub const UI_LBL_REENTRY: &str = "ui_lbl_reentry";
     /// Refractory (s):
     pub const UI_LBL_REFRACTORY: &str = "ui_lbl_refractory";
-    /// Fast
-    pub const UI_LBL_RESP_FAST: &str = "ui_lbl_resp_fast";
-    /// Slow
-    pub const UI_LBL_RESP_SLOW: &str = "ui_lbl_resp_slow";
     /// Responsiveness
     pub const UI_LBL_RESPONSIVENESS: &str = "ui_lbl_responsiveness";
     /// 🗣 Speaking

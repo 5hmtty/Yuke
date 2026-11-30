@@ -268,8 +268,6 @@
  "ui_lbl_recordings": "Recordings",
  "ui_lbl_reentry": "Re-entry policy:",
  "ui_lbl_refractory": "Refractory (s):",
- "ui_lbl_resp_fast": "Fast",
- "ui_lbl_resp_slow": "Slow",
  "ui_lbl_responsiveness": "Responsiveness",
  "ui_lbl_speaking": "🗣 Speaking",
  "ui_lbl_state_not_running": "Not running",

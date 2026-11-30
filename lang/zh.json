@@ -268,8 +268,6 @@
  "ui_lbl_recordings": "已有录音",
  "ui_lbl_reentry": "重入策略:",
  "ui_lbl_refractory": "连发保护(s):",
- "ui_lbl_resp_fast": "快",
- "ui_lbl_resp_slow": "慢",
  "ui_lbl_responsiveness": "响应速度",
  "ui_lbl_speaking": "🗣 说话中",
  "ui_lbl_state_not_running": "未启动",
