@@ -20,20 +20,18 @@ Windows 上的离线语音命令工具。念一个短词，发送一次按键、
 
 从 [Releases](https://github.com/5hmtty/Yuke/releases) 下载最新的 `Yuke-<版本>.zip`，解压到任意目录后运行 `yuke.exe`。无需安装程序：设置、录音与模板保存在 exe 同级的 `UserData/` 目录。
 
-## 构建
+启动时界面会请求管理员权限。没有权限时，如果前台窗口以管理员身份运行（游戏和部分启动器很常见），系统会拦截模拟按键。
 
-构建需要 Rust stable（MSVC）；运行需要 Windows 10 / 11。启动时界面会请求管理员权限——当前台窗口以管理员身份运行（例如游戏）时，普通权限进程的 SendInput 会被系统拦截。
+## 从源码构建
+
+需要 Rust stable（MSVC）与 Windows 10 / 11。
 
 ```bat
 cargo build --release
 powershell -ExecutionPolicy Bypass -File packaging/package_dist.ps1
-dist\Yuke-<版本>\yuke.exe
 ```
 
-- 打包脚本生成 `yuke.pak`（标准/抗噪编码器；包含随仓分发的 Silero VAD）并组装发行目录；`onnxruntime.dll` 等运行时依赖取自 `packaging/redist/`。
-- 测试须串行（会占用音频设备与临时目录）：`cargo test --all-targets -- --test-threads=1`。
-- 开发调试也可以散装运行：`xcopy /E /I assets\model target\release\model` + `copy packaging\redist\*.dll target\release\`（pak 优先于散装 model）。
-- 推送 `x.y.z` 形式的 tag 会触发 CI 构建并发布 Release。
+开发约定、测试命令与打包细节：[AGENTS.md](AGENTS.md)。
 
 ## 第一次使用
 

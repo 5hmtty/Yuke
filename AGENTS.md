@@ -23,6 +23,8 @@ powershell -ExecutionPolicy Bypass -File packaging/package_dist.ps1
 - 两个测试需要真实环境而被忽略：桌面浮窗 smoke test、麦克风录音测试。
 - UI 迭代使用 debug 构建；release 启用 fat LTO，构建较慢，适合阶段验收。
 - 模型运行于 `<exe>/model/` 或 `yuke.pak`；不要假设模型已被编译进二进制。
+- 打包脚本把 `assets/model/*.onnx` 与 `assets/silero_vad.onnx` 打进 `yuke.pak`，`onnxruntime*.dll` 取自 `packaging/redist/`。
+- 开发调试可散装运行：`xcopy /E /I assets\model target\release\model` 与 `copy packaging\redist\*.dll target\release\`；`yuke.pak` 优先于散装 model。
 
 ## 代码边界
 
@@ -66,7 +68,14 @@ git diff --check
 - 不使用 `reset --hard`、`clean`、force push 或跳过 hooks 绕过问题。
 - 一个提交只做一件事，提交信息使用 `feat:`、`fix:`、`refactor:`、`test:`、`docs:` 等前缀。
 
-## 隐私与发布
+## 发布
+
+- 版本号写在 `Cargo.toml` 与 `Cargo.lock`（`name = "yuke"` 条目）两处，必须同步。
+- 发布走 `release/x.y.z`：从 `main` 切出，`git merge --squash dev` 把 dev 的改动压成单个提交，再改版本号，走 PR 合入 `main`。
+- 推送三段数字的 tag（如 `1.3.0`）触发 CI：构建、测试、打包并创建 GitHub Release。四段版本号不匹配 tag 规则，不会触发。
+- 内置更新检查读取 `releases/latest`，Release 不能是 draft 或 pre-release，否则用户查不到更新。
+
+## 隐私与合规
 
 - 不提交 `UserData/`、`.qoder/`、`dist/`、真实录音、密钥、临时日志和个人路径。
 - `REFACTOR_PROGRESS.md` 是本地排除文件，不要复制其内容进公开文档。

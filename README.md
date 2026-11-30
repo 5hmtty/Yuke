@@ -20,20 +20,18 @@ Recognition runs entirely on-device and sends no audio anywhere. The only outbou
 
 Download the latest `Yuke-<version>.zip` from [Releases](https://github.com/5hmtty/Yuke/releases), unpack it anywhere, and run `yuke.exe`. There is no installer: settings, recordings and templates live in `UserData/` next to the executable.
 
-## Build
+The app asks for administrator rights at launch. Without them Windows blocks synthetic keystrokes while the foreground window runs elevated, which is common for games and some launchers.
 
-Building requires Rust stable (MSVC). Running requires Windows 10/11. The UI asks for administrator rights at launch, because SendInput from a non-elevated process is blocked while the foreground window runs elevated.
+## Build from source
+
+Requires Rust stable (MSVC) and Windows 10/11.
 
 ```bat
 cargo build --release
 powershell -ExecutionPolicy Bypass -File packaging/package_dist.ps1
-dist\Yuke-<version>\yuke.exe
 ```
 
-- The packaging script builds `yuke.pak` (standard and noise-robust encoders; Silero VAD is bundled) and assembles the distribution directory. Runtime dependencies such as `onnxruntime.dll` are taken from `packaging/redist/`.
-- Tests must run serially, as they use the audio device and temporary directories: `cargo test --all-targets -- --test-threads=1`.
-- For development the app can also run unpackaged: `xcopy /E /I assets\model target\release\model` and `copy packaging\redist\*.dll target\release\` (the pak takes precedence over the loose model files).
-- Pushing a semver tag such as `x.y.z` triggers CI to build and publish a release.
+Development conventions, test invocation and packaging details: [AGENTS.md](AGENTS.md).
 
 ## Getting started
 
