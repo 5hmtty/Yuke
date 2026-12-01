@@ -126,6 +126,7 @@ impl ViqApp {
             CaptureKey,
             SaveKey(String),
             SetModKey(String),
+            SetMouseKey(String), // LBUTTON/RBUTTON/MBUTTON: replaces the main key, keeping any modifier prefix
             ClearKey,
             GenProtoSingle,
             LaunchOsk(String),
@@ -316,7 +317,6 @@ impl ViqApp {
             ui.horizontal(|ui| {
                 ui.label(t(k::UI_LBL_KEY_MAPPING));
                 ui.weak(t(k::UI_HINT_KEY_BY_MACRO));
-                self.mutex_button_ui(ui, cmd);
             });
         } else {
             ui.horizontal(|ui| {
@@ -326,7 +326,7 @@ impl ViqApp {
                 let mut do_capture = false;
                 let resp = ui.add_enabled(
                     !armed,
-                    egui::TextEdit::singleline(&mut edit).desired_width(150.0),
+                    egui::TextEdit::singleline(&mut edit).desired_width(110.0),
                 );
                 if resp.changed() {
                     self.key_edit = edit.clone();
@@ -382,7 +382,35 @@ impl ViqApp {
                     self.key_mod_sel.clear();
                     actions.push(Action::SetModKey(picked));
                 }
-                self.mutex_button_ui(ui, cmd);
+                // Mouse button as the main key (the backend already treats LBUTTON/RBUTTON/MBUTTON like any other key)
+                let key_now = self.key_edit.trim().to_ascii_uppercase();
+                let mouse_now = ["LBUTTON", "RBUTTON", "MBUTTON"]
+                    .into_iter()
+                    .find(|m| key_now.ends_with(*m));
+                let mouse_text = match mouse_now {
+                    Some("LBUTTON") => t(k::UI_OPT_MOUSE_LEFT),
+                    Some("RBUTTON") => t(k::UI_OPT_MOUSE_RIGHT),
+                    Some("MBUTTON") => t(k::UI_OPT_MOUSE_MIDDLE),
+                    _ => t(k::UI_LBL_MOUSE),
+                };
+                let mut mouse_pick: Option<&'static str> = None;
+                egui::ComboBox::from_id_salt(format!("key_mouse_{cmd}"))
+                    .selected_text(mouse_text)
+                    .width(80.0)
+                    .show_ui(ui, |ui| {
+                        for (token, label) in [
+                            ("LBUTTON", t(k::UI_OPT_MOUSE_LEFT)),
+                            ("RBUTTON", t(k::UI_OPT_MOUSE_RIGHT)),
+                            ("MBUTTON", t(k::UI_OPT_MOUSE_MIDDLE)),
+                        ] {
+                            if ui.selectable_label(mouse_now == Some(token), label).clicked() {
+                                mouse_pick = Some(token);
+                            }
+                        }
+                    });
+                if let Some(token) = mouse_pick {
+                    actions.push(Action::SetMouseKey(token.to_string()));
+                }
             });
         }
 
@@ -413,6 +441,7 @@ impl ViqApp {
                 self.rename_buf = phrase.clone();
                 self.rename = Some(Rename::CommandPhrase(cmd.to_string()));
             }
+            self.mutex_button_ui(ui, cmd);
 
             // Hint area: appended to the right of "Rename command" (array order = visual left to right; the most important red text goes last)
             let mut hints: Vec<(String, bool)> = Vec::new();
@@ -606,6 +635,21 @@ impl ViqApp {
                     };
                     self.key_edit = merged.clone();
                     self.key_mod_sel.clear();
+                    self.set_cmd_field(cmd, "key", serde_json::Value::String(merged.clone()));
+                    self.persist_cfg();
+                    self.status = format!("{cmd} → {merged}");
+                }
+                Action::SetMouseKey(m) => {
+                    // The mouse button is the main key: keep any leading modifiers so CTRL+click still works
+                    let cur = self.key_edit.trim().to_ascii_uppercase();
+                    let mut parts: Vec<&str> = cur
+                        .split('+')
+                        .map(str::trim)
+                        .filter(|p| matches!(*p, "CTRL" | "SHIFT" | "ALT"))
+                        .collect();
+                    parts.push(&m);
+                    let merged = parts.join("+");
+                    self.key_edit = merged.clone();
                     self.set_cmd_field(cmd, "key", serde_json::Value::String(merged.clone()));
                     self.persist_cfg();
                     self.status = format!("{cmd} → {merged}");

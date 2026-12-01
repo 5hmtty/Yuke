@@ -532,6 +532,8 @@ pub mod k {
     pub const UI_LBL_MIN_CONFIDENCE: &str = "ui_lbl_min_confidence";
     /// Modifier
     pub const UI_LBL_MODIFIER: &str = "ui_lbl_modifier";
+    /// Mouse
+    pub const UI_LBL_MOUSE: &str = "ui_lbl_mouse";
     /// Muted
     pub const UI_LBL_MUTED: &str = "ui_lbl_muted";
     /// Name:
@@ -600,6 +602,12 @@ pub mod k {
     pub const UI_OPT_MACRO_UP: &str = "ui_opt_macro_up";
     /// Wait
     pub const UI_OPT_MACRO_WAIT: &str = "ui_opt_macro_wait";
+    /// Left
+    pub const UI_OPT_MOUSE_LEFT: &str = "ui_opt_mouse_left";
+    /// Middle
+    pub const UI_OPT_MOUSE_MIDDLE: &str = "ui_opt_mouse_middle";
+    /// Right
+    pub const UI_OPT_MOUSE_RIGHT: &str = "ui_opt_mouse_right";
     /// No group
     pub const UI_OPT_NO_GROUP: &str = "ui_opt_no_group";
     /// Not set
