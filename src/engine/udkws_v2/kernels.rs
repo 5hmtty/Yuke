@@ -228,6 +228,21 @@ pub(super) fn median_of(v: &[f64]) -> Option<f64> {
     })
 }
 
+/// live burst start: from the plateau start frame, expand left to an activity hole wider than gap frames (the left half of burst_bounds, causal version;
+/// the plateau's start and midpoint lie in the same activity connected component, so the left edge agrees).
+pub(super) fn burst_start_causal(act: &[bool], from: usize, gap: usize) -> usize {
+    if act.is_empty() {
+        return 0;
+    }
+    let mut a = from.min(act.len() - 1) as i64;
+    let mut silence = 0i64;
+    while a > 0 && silence <= gap as i64 {
+        a -= 1;
+        silence = if act[a as usize] { 0 } else { silence + 1 };
+    }
+    (a + silence).max(0) as usize
+}
+
 /// 10 ms activity frame flag (RMS dB > thr)
 #[cfg(test)]
 pub(super) fn act_flags_10ms(samples: &[f32], thr_db: f64) -> Vec<bool> {

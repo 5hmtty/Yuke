@@ -1,11 +1,14 @@
 use super::align::St8Accum;
-use super::counter::{HoldRule, LIVE_Q_WINDOW_FRAMES, LiveCounter, RollingQuantile, SosForward};
+use super::counter::{
+    HoldRule, LIVE_Q_WINDOW_FRAMES, LiveCounter, RollingQuantile, SosForward,
+    smooth_window_bounds,
+};
 use super::hold::HoldState;
 use super::identity::{
     Accepted, EmitCtx, NucJudged, StagedRun, flush_stage_run, pooled_cos, stage_append,
     window_embedding,
 };
-use super::kernels::{median_of, round_half_even};
+use super::kernels::{burst_start_causal, median_of, round_half_even};
 use super::types::Route;
 use super::{
     Engine, INVALID, NucleiMode, NucleiParams, NucleiTemplates, diag_ident_on, nuclei_diag_on,
@@ -53,9 +56,6 @@ impl Engine {
         live.flush_closed_stage(&inp, &mut sink);
     }
 }
-pub(super) fn smooth_window_bounds(i: usize, env_base: usize) -> (usize, usize) {
-    (i.saturating_sub(2).max(env_base), i + 2)
-}
 
 /// Same-command adaptive merge hole (rows): effective once the rolling median character length has >= 2 samples
 /// (same rule as the offline slow path).
@@ -79,21 +79,6 @@ fn window_gate(act: &[bool], act_base: usize, g: usize, rows: usize) -> f64 {
         }
     }
     s / (8 * rows) as f64
-}
-
-/// live burst start: from the plateau start frame, expand left to an activity hole wider than gap frames (the left half of burst_bounds, causal version;
-/// the plateau's start and midpoint lie in the same activity connected component, so the left edge agrees).
-pub(super) fn burst_start_causal(act: &[bool], from: usize, gap: usize) -> usize {
-    if act.is_empty() {
-        return 0;
-    }
-    let mut a = from.min(act.len() - 1) as i64;
-    let mut silence = 0i64;
-    while a > 0 && silence <= gap as i64 {
-        a -= 1;
-        silence = if act[a as usize] { 0 } else { silence + 1 };
-    }
-    (a + silence).max(0) as usize
 }
 
 /// A nucleus queued for identity. The counter's peak height is dropped at this boundary because

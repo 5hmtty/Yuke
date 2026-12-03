@@ -715,7 +715,10 @@ fn construction_builds_nuclei_state_and_the_cache_reproduces_it() {
         "each centroid is one encoder embedding"
     );
     let e = t.exp_nuclei;
-    assert!(e >= 1, "expected nuclei is at least 1 (got {e})");
+    assert_eq!(
+        e, 2,
+        "the two-burst fixture must be counted by the same causal counter the live path uses"
+    );
     assert_eq!(
         t.seq.is_some(),
         e >= 2,

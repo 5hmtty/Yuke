@@ -9,7 +9,7 @@
 use anyhow::Context;
 use std::collections::{BTreeMap, HashMap};
 
-const CACHE_VERSION: u32 = 7; // 7: identity-window default changed (0.16 -> 0.04)
+const CACHE_VERSION: u32 = 8; // 8: template rows and nuclei use the live front-end/counter path
 
 fn cache_version() -> u32 {
     CACHE_VERSION
