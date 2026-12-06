@@ -159,12 +159,16 @@ fn engine_overrides_apply_and_clamp() {
         min_conf: Some(0.8),
         act_db: Some(-58.0),
         auto_gate: Some(true),
+        single_wait: Some(true),
+        early_emit: Some(true),
         ..Default::default()
     }
     .apply_to(&mut p);
     assert_eq!(p.refr_s, 0.15);
     assert_eq!(p.min_conf, 0.8);
     assert_eq!(p.act_db, -58.0);
+    assert!(p.single_wait);
+    assert!(p.early_emit);
     // Out-of-range clamping (the same rule as the settings-page input validation)
     EngineOverrides {
         refr_s: Some(9.0),
@@ -457,10 +461,10 @@ fn live_identity_rejection_releases_the_queue_without_stalling_stage() {
     assert_eq!(eng.rejected, 1);
 }
 
-/// Two nuclei in one burst with exp_nuclei = 2 (hold off): both are judged, staged and merged into
-/// one grouped Accepted (score = max, start = first, end = last).
+/// A command without a sequence template is an L=1 reference: the first nucleus fires, and the
+/// second nucleus inside the refractory watermark is swallowed (the old exp>1 grouping is gone).
 #[test]
-fn live_golden_two_nuclei_grouped_into_one_accepted() {
+fn live_golden_two_nuclei_without_sequence_fire_once() {
     if !repo_encoder().exists() {
         println!("skipped (the repository has no encoder under assets/model)");
         return;
@@ -479,10 +483,14 @@ fn live_golden_two_nuclei_grouped_into_one_accepted() {
     ]);
     live_golden_seed(&mut eng, &env);
 
-    // First advance: both nuclei are counted (frames 94, 144). The first identity window [10, 14) is
-    // available and staged; the second ([16, 20)) waits for its rows.
+    // First advance: the first identity window is available and the L=1 command fires.
     eng.advance_nuclei_live(false);
-    assert!(eng.accepted.is_empty());
+    assert_eq!(eng.accepted.len(), 1, "accepted={:?}", eng.accepted);
+    let a = &eng.accepted[0];
+    assert_eq!((a.peak_frame, a.cmd), (94, 0));
+    assert!((a.score - 0.85).abs() < 1e-4, "identity score={}", a.score);
+    assert!((a.start_sec - 0.90f32).abs() < 1e-5, "start={}", a.start_sec);
+    assert!((a.end_sec - 0.98f32).abs() < 1e-5, "end={}", a.end_sec);
     assert_eq!(
         live_ref(&eng).pending_ident,
         vec![PendingNucleus {
@@ -490,22 +498,15 @@ fn live_golden_two_nuclei_grouped_into_one_accepted() {
             burst_seq: 1
         }]
     );
-    assert!(live_ref(&eng).burst.is_some());
 
-    // Second advance: rows flush, the burst closes, the second nucleus is judged and the two-nucleus
-    // staging run reaches exp_nuclei = 2 -> merged into one Accepted.
+    // Second advance: the second nucleus is inside the refractory watermark and is swallowed.
     live_golden_flush_rows(&mut eng);
     eng.advance_nuclei_live(false);
     assert_eq!(eng.accepted.len(), 1, "accepted={:?}", eng.accepted);
-    let a = &eng.accepted[0];
-    assert_eq!((a.peak_frame, a.cmd), (94, 0));
-    assert!((a.score - 0.85).abs() < 1e-4, "identity score={}", a.score);
-    assert!((a.start_sec - 0.90f32).abs() < 1e-5, "start={}", a.start_sec);
-    assert!((a.end_sec - 1.48f32).abs() < 1e-5, "end={}", a.end_sec);
     assert_eq!(eng.rejected, 0);
     {
         let nuc = eng.nuc.as_ref().expect("nuclei state");
-        assert_eq!(nuc.refr_until_pf, 94 + 57);
+        assert_eq!(nuc.refr_until_pf, 144 + 57);
         assert!(
             nuc.single_durs.is_empty(),
             "two nuclei are not a single-character duration sample"

@@ -5,8 +5,9 @@ use super::counter::{
 };
 use super::hold::HoldState;
 use super::identity::{
-    Accepted, EmitCtx, NucJudged, StagedRun, flush_stage_run, pooled_cos, stage_append,
-    window_embedding,
+    Accepted, AlignScratch, CloseResult, MultiDecision, NucObs, command_ref, command_ref_count,
+    cosine_f32, emit_with_refractory, judge_multi, judge_multi_close, judge_multi_longer,
+    max_position_cos, pooled_cos, window_embedding,
 };
 use super::kernels::{burst_start_causal, median_of, round_half_even};
 use super::types::Route;
@@ -49,11 +50,9 @@ impl Engine {
             refr_until_pf: &mut nuc.refr_until_pf,
         };
         live.judge_identities(&inp, &mut sink, new_nuclei, final_flush);
-        // Grouped-path moment c: the staged burst is closed and all its nuclei are judged -> emit the remainder (including the last group).
-        // Checked separately (not inside the ident block): after a burst closes pending_ident may already be empty,
-        // so that poll sees no identity decision and a missed check would delay the last group until the next burst.
-        // (a new burst not yet open, or a different sequence number, both count as "closed"; pending_ident's ordering guarantees "judged")
-        live.flush_closed_stage(&inp, &mut sink);
+        // Emit complete multi-syllable words and release held single-syllable hits; on burst
+        // close this also runs the fallback.
+        live.flush_multi(&inp, &mut sink, final_flush);
     }
 }
 
@@ -79,6 +78,28 @@ fn window_gate(act: &[bool], act_base: usize, g: usize, rows: usize) -> f64 {
         }
     }
     s / (8 * rows) as f64
+}
+
+/// Whole-word gate: pooled cosine over the word span (first nucleus' window start to the last
+/// nucleus' window end) against the command's whole-word centroid, i.e. global vs global.
+/// `None` when the row window is no longer buffered, so a missing window never rejects a hit.
+fn word_gate(inp: &LiveInputs<'_>, start_pf: usize, end_pf: usize, cmd: usize) -> Option<f64> {
+    let t = inp.templates.per_cmd.get(cmd)?;
+    let g0 = round_half_even((start_pf as f64 * 0.01 - inp.p.ident_back_sec - 0.04) / 0.08).max(0)
+        as usize;
+    let g1 = round_half_even((end_pf as f64 * 0.01 + inp.p.ident_fwd_sec - 0.04) / 0.08).max(0)
+        as usize
+        + 1;
+    let hb = inp.st8.head_base;
+    if g0 < hb || g1 > inp.st8.abs_len() {
+        return None;
+    }
+    Some(pooled_cos(
+        &inp.st8.cs,
+        g0 - hb,
+        g1 - hb,
+        &t.centroid,
+    ))
 }
 
 /// A nucleus queued for identity. The counter's peak height is dropped at this boundary because
@@ -152,11 +173,44 @@ impl FloorCoef {
     }
 }
 
-/// Mutable outputs shared by the identity and stage-flush phases (everything else is read-only or lives in LiveNuclei).
+/// Mutable outputs shared by the identity and multi-lane phases (everything else is read-only or lives in LiveNuclei).
 struct LiveSink<'a> {
     accepted: &'a mut Vec<Accepted>,
     rejected: &'a mut u64,
     refr_until_pf: &'a mut usize,
+}
+
+/// A single-syllable hit held while `single_wait` gives a longer command a look-ahead.
+#[derive(Debug, Clone, Copy)]
+struct HeldSingle {
+    obs_idx: usize,
+    pf: usize,
+    cmd: usize,
+    score: f64,
+    start: f32,
+    end: f32,
+    /// Envelope frame when the hold started, so `single_wait_frames` counts from the decision,
+    /// not from the nucleus peak (identity runs after the window tail is flushed).
+    since: usize,
+}
+
+/// Per-burst multi-nucleus state. Cleared when the burst changes.
+#[derive(Default)]
+struct MultiState {
+    burst_seq: u64,
+    obs: Vec<NucObs>,
+    /// First nucleus not yet consumed by an emission.
+    seg_start: usize,
+    held: Option<HeldSingle>,
+}
+
+impl MultiState {
+    fn reset(&mut self, burst_seq: u64) {
+        self.burst_seq = burst_seq;
+        self.obs.clear();
+        self.seg_start = 0;
+        self.held = None;
+    }
 }
 
 /// Live causal path state (advances only when streaming=true; the offline full path never touches it)
@@ -178,10 +232,8 @@ pub(super) struct LiveNuclei {
     // Guards against activity-frame noise pushing the back-expansion out of bounds and re-consuming an already counted region of the previous burst)
     /// Emitted nuclei awaiting identity, judged in order once their window tail is flushed.
     pub(super) pending_ident: Vec<PendingNucleus>,
-    pub(super) burst_seq: u64, // Opened-burst counter (the grouping id used by pending_ident and stage)
-    // Live staging for the grouped path. The list is always a single same-command run; once the
-    // burst is closed and judged, advance_nuclei_live checks it for emission. None = no unemitted staging.
-    stage: Option<StagedRun>,
+    pub(super) burst_seq: u64, // Opened-burst counter (the grouping id used by pending_ident and multi state)
+    multi: MultiState,
     diag: Vec<(usize, usize, usize, f64)>, // (peak frame, emit frame, cmd_idx, cos)
     routes: Vec<Route>,
     pub(super) hold: HoldState,
@@ -214,7 +266,7 @@ impl LiveNuclei {
             consumed_watermark: 0,
             pending_ident: Vec::new(),
             burst_seq: 0,
-            stage: None,
+            multi: MultiState::default(),
             diag: Vec::new(),
             routes: vec![Route::Nuclei; n_cmds],
             hold: HoldState::new(n_cmds),
@@ -279,11 +331,14 @@ impl LiveNuclei {
             (false, INVALID)
         } else {
             let hb = inp.st8.head_base;
-            let cosv = pooled_cos(
+            // Multi-syllable commands cannot reach min_conf against their whole-word centroid
+            // from one syllable; use the highest per-position reference instead. A single
+            // command has exactly one reference, so this is bit-identical to the old value.
+            let cosv = max_position_cos(
                 &inp.st8.cs,
                 (g + 1 - w).saturating_sub(hb),
                 (g + 1) - hb,
-                &inp.templates.per_cmd[ci].centroid,
+                &inp.templates.per_cmd[ci],
             );
             let gate = window_gate(inp.act, inp.act_base, g, w);
             let valid = gate >= inp.p.gate_frac;
@@ -497,9 +552,12 @@ impl LiveNuclei {
         flushed
     }
 
-    /// Per-nucleus identity: centred-window raw cosine argmax across all commands (same as offline finish_nuclei).
-    /// Nuclei are queued with the burst sequence number and judged in order; a nucleus whose window tail rows are not
-    /// flushed yet is held (final_flush forces it), keeping the identity window as long as replay's.
+    /// Per-nucleus identity observation. Every nucleus enters the multi-nucleus lane; the old
+    /// whole-centroid pre-rejection is gone because a partial syllable is naturally below the
+    /// whole-word centroid while still being the first character of a longer command.
+    ///
+    /// Nuclei are queued with the burst sequence number and judged in order; a nucleus whose
+    /// window tail rows are not flushed yet is held (final_flush forces it).
     fn judge_identities(
         &mut self,
         inp: &LiveInputs<'_>,
@@ -508,143 +566,253 @@ impl LiveNuclei {
         final_flush: bool,
     ) {
         self.pending_ident.extend(new_nuclei);
-        if !self.pending_ident.is_empty() {
-            let rows_flushed = inp.st8.abs_len();
-            let hb = inp.st8.head_base;
-            let mut ready_until = 0usize;
-            for (k, p) in self.pending_ident.iter().enumerate() {
-                let tau = p.peak_frame as f64 * 0.01;
-                let g1 =
-                    round_half_even((tau + inp.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
-                if !final_flush && g1 > rows_flushed {
-                    break; // Preserve order: while the head is incomplete, everything waits
-                }
-                ready_until = k + 1;
+        if self.pending_ident.is_empty() {
+            return;
+        }
+        let rows_flushed = inp.st8.abs_len();
+        let hb = inp.st8.head_base;
+        let mut ready_until = 0usize;
+        for (k, p) in self.pending_ident.iter().enumerate() {
+            let tau = p.peak_frame as f64 * 0.01;
+            let g1 =
+                round_half_even((tau + inp.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
+            if !final_flush && g1 > rows_flushed {
+                break; // Preserve order: while the head is incomplete, everything waits
             }
-            let emit_frame = (self.env_base + self.env.len()).saturating_sub(1);
-            let emit_ctx = EmitCtx {
-                templates: &inp.templates.per_cmd,
-                min_conf: inp.p.min_conf,
-                force_dtw: false,
-                diag: nuclei_diag_on(),
-                cmds: inp.cmds,
-            };
-            let dim = inp
-                .templates
-                .per_cmd
-                .first()
-                .map(|t| t.centroid.len())
-                .unwrap_or(0);
-            let diag_ident = diag_ident_on();
-            for p in self.pending_ident[..ready_until].iter() {
-                let (pf, bseq) = (p.peak_frame, p.burst_seq);
-                let tau = pf as f64 * 0.01;
-                let g0 =
-                    round_half_even((tau - inp.p.ident_back_sec - 0.04) / 0.08).max(0) as usize;
-                let mut g1 =
-                    round_half_even((tau + inp.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
-                if final_flush {
-                    g1 = g1.min(rows_flushed).max(g0 + 1); // Forced decision on a truncated window (no more rows arrive)
+            ready_until = k + 1;
+        }
+        let ready: Vec<PendingNucleus> = self.pending_ident.drain(..ready_until).collect();
+        let emit_frame = (self.env_base + self.env.len()).saturating_sub(1);
+        let dim = inp
+            .templates
+            .per_cmd
+            .first()
+            .map(|t| t.centroid.len())
+            .unwrap_or(0);
+        let diag_ident = diag_ident_on();
+        for p in ready {
+            let (pf, bseq) = (p.peak_frame, p.burst_seq);
+            let tau = pf as f64 * 0.01;
+            let g0 = round_half_even((tau - inp.p.ident_back_sec - 0.04) / 0.08).max(0) as usize;
+            let mut g1 =
+                round_half_even((tau + inp.p.ident_fwd_sec - 0.04) / 0.08).max(0) as usize + 1;
+            if final_flush {
+                g1 = g1.min(rows_flushed).max(g0 + 1); // Forced decision on a truncated window
+            }
+            let mut best = (-1.0f64, 0usize);
+            let mut second = -1.0f64;
+            for (ci, t) in inp.templates.per_cmd.iter().enumerate() {
+                let c = pooled_cos(
+                    &inp.st8.cs,
+                    g0.saturating_sub(hb),
+                    g1.saturating_sub(hb),
+                    &t.centroid,
+                );
+                if c > best.0 {
+                    second = best.0;
+                    best = (c, ci);
+                } else if c > second {
+                    second = c;
                 }
-                let mut best = (-1.0f64, 0usize);
-                let mut second = -1.0f64;
-                for (ci, t) in inp.templates.per_cmd.iter().enumerate() {
-                    let c = pooled_cos(
-                        &inp.st8.cs,
-                        g0.saturating_sub(hb),
-                        g1.saturating_sub(hb),
-                        &t.centroid,
-                    );
-                    if c > best.0 {
-                        second = best.0;
-                        best = (c, ci);
-                    } else if c > second {
-                        second = c;
-                    }
-                }
-                if diag_ident {
-                    eprintln!(
-                        "[nlive-ident] pf={pf} bseq={bseq} cmd={cmd_i}({name}) best={best:.4} second={second:.4} min_conf={mc:.4} {verdict}",
-                        pf = pf,
-                        bseq = bseq,
-                        cmd_i = best.1,
-                        name = inp.cmds.get(best.1).map(String::as_str).unwrap_or("?"),
-                        best = best.0,
-                        second = second,
-                        mc = inp.p.min_conf,
-                        verdict = if best.0 < inp.p.min_conf {
-                            "reject-minconf"
-                        } else {
-                            "full-ok"
-                        },
-                    );
-                }
-                if best.0 < inp.p.min_conf {
-                    *sink.rejected = sink.rejected.saturating_add(1);
-                    continue;
-                }
-                push_diag_capped(&mut self.diag, (pf, emit_frame, best.1, best.0));
-                let nuc_j = NucJudged {
-                    pf,
-                    cmd: best.1,
-                    score: best.0,
-                    start: (tau - 0.04) as f32,
-                    end: (tau + 0.04) as f32,
-                    emb: window_embedding(
-                        &inp.st8.cs,
-                        g0.saturating_sub(hb),
-                        g1.saturating_sub(hb),
-                        dim,
-                    )
-                    .unwrap_or_default(),
-                };
-                stage_append(
-                    &emit_ctx,
-                    &mut self.stage,
-                    bseq,
-                    nuc_j,
-                    &mut *sink.accepted,
-                    inp.p.refr_pf,
-                    &mut *sink.refr_until_pf,
+            }
+            if diag_ident {
+                eprintln!(
+                    "[nlive-ident] pf={pf} bseq={bseq} nearest={cmd_i}({name}) best={best:.4} second={second:.4} (no pre-rejection)",
+                    cmd_i = best.1,
+                    name = inp.cmds.get(best.1).map(String::as_str).unwrap_or("?"),
+                    best = best.0,
+                    second = second,
                 );
             }
-            self.pending_ident.drain(..ready_until);
+            push_diag_capped(&mut self.diag, (pf, emit_frame, best.1, best.0));
+            let emb = window_embedding(
+                &inp.st8.cs,
+                g0.saturating_sub(hb),
+                g1.saturating_sub(hb),
+                dim,
+            )
+            .unwrap_or_default();
+            if diag_ident {
+                eprintln!("[nlive-nuc] pf={pf} bseq={bseq}");
+                for (ci, t) in inp.templates.per_cmd.iter().enumerate() {
+                    for r in 0..command_ref_count(t) {
+                        for (pos, c) in command_ref(t, r).iter().enumerate() {
+                            eprintln!(
+                                "[nlive-pos] pf={pf} cmd={ci}({name}) rec={r} pos={pos} cos={:.4}",
+                                cosine_f32(&emb, c),
+                                name = inp.cmds.get(ci).map(String::as_str).unwrap_or("?")
+                            );
+                        }
+                    }
+                }
+            }
+            if self.multi.burst_seq != bseq {
+                self.flush_multi(inp, sink, true);
+                self.multi.reset(bseq);
+            }
+            self.multi.obs.push(NucObs {
+                pf,
+                emb,
+                start: (tau - 0.04) as f32,
+                end: (tau + 0.04) as f32,
+            });
+            self.flush_multi(inp, sink, false);
         }
     }
 
-    /// Grouped-path moment c: the staged burst is closed (a new burst not yet open, or a different sequence number)
-    /// and all its nuclei are judged (pending_ident preserves order) -> emit the remainder, including the last group.
-    fn flush_closed_stage(&mut self, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>) {
-        let stage_closed_all_judged = match &self.stage {
-            Some(run) => {
-                !run.nuclei.is_empty()
-                    && self.burst.as_ref().map(|b| b.seq) != Some(run.burst_seq)
-                    && !self
-                        .pending_ident
-                        .iter()
-                        .any(|p| p.burst_seq == run.burst_seq)
-            }
-            None => false,
-        };
-        if !stage_closed_all_judged {
+    /// Decide and emit the multi-nucleus lane for the current burst.
+    fn flush_multi(&mut self, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>, final_flush: bool) {
+        if self.multi.obs.is_empty() {
             return;
         }
-        if let Some(run) = self.stage.take() {
-            let emit_ctx = EmitCtx {
-                templates: &inp.templates.per_cmd,
-                min_conf: inp.p.min_conf,
-                force_dtw: false,
-                diag: nuclei_diag_on(),
-                cmds: inp.cmds,
-            };
-            flush_stage_run(
-                &emit_ctx,
-                &run.nuclei,
-                &mut *sink.accepted,
-                inp.p.refr_pf,
-                &mut *sink.refr_until_pf,
+        let open = self.burst.as_ref().map(|b| b.seq);
+        let closed = final_flush
+            || (open != Some(self.multi.burst_seq)
+                && !self
+                    .pending_ident
+                    .iter()
+                    .any(|p| p.burst_seq == self.multi.burst_seq));
+        if closed {
+            self.close_multi(inp, sink);
+            return;
+        }
+        let now = self.env_base + self.env.len();
+        let weak_floor = (inp.p.min_conf - 0.15).max(0.0);
+        let gate = |s: usize, e: usize, c: usize| word_gate(inp, s, e, c);
+        let mut scratch = AlignScratch::default();
+        loop {
+            if let Some(h) = self.multi.held {
+                if now.saturating_sub(h.since) >= inp.p.single_wait_frames {
+                    self.emit_held(h, inp, sink);
+                    self.multi.seg_start = h.obs_idx + 1;
+                    self.multi.held = None;
+                    continue;
+                }
+                if let MultiDecision::Complete(hit) | MultiDecision::Early(hit) =
+                    judge_multi_longer(
+                        &self.multi.obs,
+                        self.multi.seg_start,
+                        &inp.templates.per_cmd,
+                        inp.p.min_conf,
+                        weak_floor,
+                        inp.p.early_emit,
+                        Some(&gate),
+                        &mut scratch,
+                    )
+                {
+                    if hit.ref_len >= 2 && hit.start_idx <= h.obs_idx && h.obs_idx <= hit.end_idx {
+                        self.emit_hit(hit, inp, sink);
+                        self.multi.seg_start = hit.end_idx + 1;
+                        self.multi.held = None;
+                        continue;
+                    }
+                }
+                break;
+            }
+            match judge_multi(
+                &self.multi.obs,
+                self.multi.seg_start,
+                &inp.templates.per_cmd,
+                inp.p.min_conf,
+                weak_floor,
+                inp.p.early_emit,
+                Some(&gate),
+                &mut scratch,
+            ) {
+                MultiDecision::Complete(hit) => {
+                    if hit.ref_len == 1 && hit.k == 1 && inp.p.single_wait {
+                        self.multi.held = Some(HeldSingle {
+                            obs_idx: hit.start_idx,
+                            pf: self.multi.obs[hit.start_idx].pf,
+                            cmd: hit.cmd,
+                            score: hit.score,
+                            start: self.multi.obs[hit.start_idx].start,
+                            end: self.multi.obs[hit.start_idx].end,
+                            since: now,
+                        });
+                        break;
+                    }
+                    self.emit_hit(hit, inp, sink);
+                    self.multi.seg_start = hit.end_idx + 1;
+                }
+                MultiDecision::Early(hit) => {
+                    self.emit_hit(hit, inp, sink);
+                    self.multi.seg_start = hit.end_idx + 1;
+                }
+                MultiDecision::DropEarliest => {
+                    self.multi.seg_start += 1;
+                    if self.multi.seg_start >= self.multi.obs.len() {
+                        break;
+                    }
+                }
+                MultiDecision::Wait => break,
+            }
+        }
+    }
+
+    fn emit_hit(&self, hit: super::identity::WordHit, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>) {
+        let o0 = &self.multi.obs[hit.start_idx];
+        let o1 = &self.multi.obs[hit.end_idx];
+        let anchor = &self.multi.obs[hit.match_idx];
+        if nuclei_diag_on() {
+            eprintln!(
+                "[nlive-multi] {} start={:.2}s anchor={:.2}s k={} score={:.4}",
+                inp.cmds.get(hit.cmd).map(String::as_str).unwrap_or("?"),
+                o0.start,
+                anchor.pf as f64 * 0.01,
+                hit.k,
+                hit.score
             );
         }
+        let a = Accepted {
+            score: hit.score,
+            peak_frame: anchor.pf,
+            cmd: hit.cmd,
+            start_sec: o0.start,
+            end_sec: o1.end,
+        };
+        emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf);
+    }
+
+    fn emit_held(&self, h: HeldSingle, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>) {
+        if nuclei_diag_on() {
+            eprintln!(
+                "[nlive-multi] held {} release pf={} score={:.4}",
+                inp.cmds.get(h.cmd).map(String::as_str).unwrap_or("?"),
+                h.pf,
+                h.score
+            );
+        }
+        let a = Accepted {
+            score: h.score,
+            peak_frame: h.pf,
+            cmd: h.cmd,
+            start_sec: h.start,
+            end_sec: h.end,
+        };
+        emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf);
+    }
+
+    fn close_multi(&mut self, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>) {
+        if let Some(h) = self.multi.held.take() {
+            self.emit_held(h, inp, sink);
+            self.multi.seg_start = h.obs_idx + 1;
+        }
+        let weak_floor = (inp.p.min_conf - 0.15).max(0.0);
+        let gate = |s: usize, e: usize, c: usize| word_gate(inp, s, e, c);
+        let CloseResult { hits, rejected } = judge_multi_close(
+            &self.multi.obs,
+            self.multi.seg_start,
+            &inp.templates.per_cmd,
+            inp.p.min_conf,
+            weak_floor,
+            Some(&gate),
+        );
+        for hit in hits {
+            self.emit_hit(hit, inp, sink);
+        }
+        *sink.rejected = sink.rejected.saturating_add(rejected);
+        self.multi.reset(0);
     }
 }
 
@@ -671,6 +839,7 @@ pub(super) fn push_diag_capped(
 mod tests {
     use super::*;
     use super::super::counter::Nucleus;
+    use super::super::{CmdSeqTemplate, CommandTemplate, NucleiTemplates};
 
     #[test]
     fn counter_and_close_emissions_keep_their_burst_sequence() {
@@ -769,6 +938,167 @@ mod tests {
     }
 
     #[test]
+    fn multi_lane_emits_a_complete_word_and_uses_the_last_match_anchor() {
+        let mut e0 = vec![0.0f32; 256];
+        e0[0] = 1.0;
+        let mut e1 = vec![0.0f32; 256];
+        e1[1] = 1.0;
+        let templates = NucleiTemplates {
+            per_cmd: vec![CommandTemplate {
+                centroid: vec![0.0; 256],
+                med_rows: 10.0,
+                exp_nuclei: 2,
+                seq: Some(CmdSeqTemplate {
+                    recs: vec![vec![e0.clone(), e1.clone()]],
+                    n: 2,
+                }),
+            }],
+            char_dur_prior: 0.32,
+        };
+        let p = NucleiParams {
+            min_conf: 0.6,
+            refr_pf: 0,
+            ..NucleiParams::default()
+        };
+        let act: Vec<bool> = Vec::new();
+        let cmds = vec!["seq".to_string()];
+        let st8 = St8Accum::new();
+        let inp = LiveInputs {
+            p: &p,
+            templates: &templates,
+            st8: &st8,
+            act: &act,
+            act_base: 0,
+            cmds: &cmds,
+        };
+        let mut live = LiveNuclei::new(1);
+        live.multi.reset(1);
+        live.multi.obs.push(NucObs {
+            pf: 10,
+            emb: e0,
+            start: 0.06,
+            end: 0.14,
+        });
+        live.multi.obs.push(NucObs {
+            pf: 20,
+            emb: e1,
+            start: 0.16,
+            end: 0.24,
+        });
+        let mut counter = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        counter.start();
+        live.burst = Some(LiveBurst {
+            counter,
+            a10: 0,
+            counted_upto: 0,
+            n_nuclei: 0,
+            seq: 1,
+        });
+        let mut accepted = Vec::new();
+        let mut rejected = 0u64;
+        let mut refr = 0usize;
+        let mut sink = LiveSink {
+            accepted: &mut accepted,
+            rejected: &mut rejected,
+            refr_until_pf: &mut refr,
+        };
+        live.flush_multi(&inp, &mut sink, false);
+        assert_eq!(accepted.len(), 1, "accepted={accepted:?}");
+        assert_eq!(accepted[0].cmd, 0);
+        assert_eq!(accepted[0].peak_frame, 20, "anchor = last diagonal match");
+        assert!(live.multi.seg_start > 1);
+    }
+
+    #[test]
+    fn single_wait_holds_a_single_until_the_longer_command_claims_it() {
+        let mut e0 = vec![0.0f32; 256];
+        e0[0] = 1.0;
+        let mut e1 = vec![0.0f32; 256];
+        e1[1] = 1.0;
+        let templates = NucleiTemplates {
+            per_cmd: vec![
+                CommandTemplate {
+                    centroid: vec![0.0; 256],
+                    med_rows: 10.0,
+                    exp_nuclei: 2,
+                    seq: Some(CmdSeqTemplate {
+                        recs: vec![vec![e0.clone(), e1.clone()]],
+                        n: 2,
+                    }),
+                },
+                CommandTemplate {
+                    centroid: e0.clone(),
+                    med_rows: 10.0,
+                    exp_nuclei: 1,
+                    seq: Some(CmdSeqTemplate {
+                        recs: vec![vec![e0.clone()]],
+                        n: 1,
+                    }),
+                },
+            ],
+            char_dur_prior: 0.32,
+        };
+        let p = NucleiParams {
+            min_conf: 0.6,
+            refr_pf: 0,
+            single_wait: true,
+            single_wait_frames: 30,
+            ..NucleiParams::default()
+        };
+        let act: Vec<bool> = Vec::new();
+        let cmds = vec!["two".to_string(), "one".to_string()];
+        let st8 = St8Accum::new();
+        let inp = LiveInputs {
+            p: &p,
+            templates: &templates,
+            st8: &st8,
+            act: &act,
+            act_base: 0,
+            cmds: &cmds,
+        };
+        let mut live = LiveNuclei::new(2);
+        live.multi.reset(1);
+        live.multi.obs.push(NucObs {
+            pf: 10,
+            emb: e0.clone(),
+            start: 0.06,
+            end: 0.14,
+        });
+        let mut counter = LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false);
+        counter.start();
+        live.burst = Some(LiveBurst {
+            counter,
+            a10: 0,
+            counted_upto: 0,
+            n_nuclei: 0,
+            seq: 1,
+        });
+        let mut accepted = Vec::new();
+        let mut rejected = 0u64;
+        let mut refr = 0usize;
+        let mut sink = LiveSink {
+            accepted: &mut accepted,
+            rejected: &mut rejected,
+            refr_until_pf: &mut refr,
+        };
+        live.flush_multi(&inp, &mut sink, false);
+        assert!(sink.accepted.is_empty(), "the single must wait");
+        assert!(live.multi.held.is_some());
+
+        live.multi.obs.push(NucObs {
+            pf: 20,
+            emb: e1,
+            start: 0.16,
+            end: 0.24,
+        });
+        live.flush_multi(&inp, &mut sink, false);
+        assert_eq!(sink.accepted.len(), 1, "accepted={:?}", sink.accepted);
+        assert_eq!(sink.accepted[0].cmd, 0, "the longer command must win");
+        assert_eq!(sink.accepted[0].peak_frame, 20);
+        assert!(live.multi.held.is_none());
+    }
+
+    #[test]
     fn smooth_window_bounds_no_underflow_at_session_start() {
         assert_eq!(smooth_window_bounds(0, 0), (0, 2));
         assert_eq!(smooth_window_bounds(1, 0), (0, 3));
@@ -803,6 +1133,74 @@ mod tests {
         assert_eq!(
             smooth_window_bounds(1, 0).1 - smooth_window_bounds(1, 0).0 + 1,
             4
+        );
+    }
+
+    fn st8_with_rows(rows: Vec<Vec<f32>>) -> St8Accum {
+        let mut st8 = St8Accum::new();
+        let mut cs = vec![vec![0.0f64; rows[0].len()]];
+        for r in &rows {
+            let mut last = cs.last().unwrap().clone();
+            for (a, b) in last.iter_mut().zip(r) {
+                *a += *b as f64;
+            }
+            cs.push(last);
+        }
+        st8.rows = rows;
+        st8.cs = cs;
+        st8
+    }
+
+    #[test]
+    fn word_gate_pools_the_whole_span_against_the_whole_word_centroid() {
+        let mut e0 = vec![0.0f32; 256];
+        e0[0] = 1.0;
+        let mut e1 = vec![0.0f32; 256];
+        e1[1] = 1.0;
+        let templates = NucleiTemplates {
+            per_cmd: vec![CommandTemplate {
+                centroid: e0.clone(),
+                med_rows: 10.0,
+                exp_nuclei: 2,
+                seq: Some(CmdSeqTemplate {
+                    recs: vec![vec![e0.clone(), e1.clone()]],
+                    n: 2,
+                }),
+            }],
+            char_dur_prior: 0.32,
+        };
+        let p = NucleiParams {
+            ident_back_sec: 0.12,
+            ident_fwd_sec: 0.04,
+            ..NucleiParams::default()
+        };
+        let act: Vec<bool> = Vec::new();
+        let cmds = vec!["w".to_string()];
+        let st8 = st8_with_rows(vec![e0.clone(); 40]);
+        let inp = LiveInputs {
+            p: &p,
+            templates: &templates,
+            st8: &st8,
+            act: &act,
+            act_base: 0,
+            cmds: &cmds,
+        };
+        let g = word_gate(&inp, 10, 130, 0).expect("the span rows are buffered");
+        assert!((g - 1.0).abs() < 1e-6, "g={g}");
+        assert!(word_gate(&inp, 10, 130, 1).is_none(), "no such command");
+
+        let short = st8_with_rows(vec![e0; 5]);
+        let inp = LiveInputs {
+            p: &p,
+            templates: &templates,
+            st8: &short,
+            act: &act,
+            act_base: 0,
+            cmds: &cmds,
+        };
+        assert!(
+            word_gate(&inp, 10, 130, 0).is_none(),
+            "an unbuffered window is not a rejection"
         );
     }
 }

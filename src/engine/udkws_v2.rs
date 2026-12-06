@@ -5,7 +5,7 @@
 //! beside it, split by direction:
 //!
 //! - `templates.rs` -- recordings -> acoustic template (offline batch, write side)
-//! - `identity.rs`  -- template vs rows -> score (read side)
+//! - `identity.rs`  -- template vs rows -> score (read side), including the multi-nucleus prefix alignment
 //! - `proto_io.rs`  -- `embed_proto_v2.json` ({cmd:{}}), which only records *which* commands have a template
 //! - `nuclei_cache.rs` (parent module) -- persists the templates so startup skips re-encoding
 
@@ -66,6 +66,10 @@ pub struct EngineParams {
     pub act_gate_up_alpha: f64, // Grey-band upward-chase EMA per frame (default 0.001; 0 = disabled,
     pub act_gate_up_guard_db: f64, // Speech guard band: frames at or above gate + this never raise the gate (default 12 dB;
     pub act_gate_fixed: bool,
+    /// Let a single-syllable hit wait briefly before a longer command can claim the same nucleus.
+    pub single_wait: bool,
+    /// Emit a multi-syllable command as soon as only one candidate remains.
+    pub early_emit: bool,
 }
 
 fn min_conf_default() -> f64 {
@@ -99,6 +103,8 @@ impl Default for EngineParams {
             act_gate_up_alpha: 0.001,
             act_gate_up_guard_db: 12.0,
             act_gate_fixed: true,
+            single_wait: false,
+            early_emit: false,
         }
     }
 }
@@ -481,7 +487,7 @@ pub fn debug_log_on() -> bool {
             .unwrap_or(false)
 }
 
-/// Start-up parameter override: the four settings-page values are passed explicitly into the engine instead of relying on process env.
+/// Start-up parameter override: the settings-page values are passed explicitly into the engine instead of relying on process env.
 /// `None` = keep the env / built-in default (internal construction paths).
 #[derive(Clone, Copy, Default, Debug)]
 pub struct EngineOverrides {
@@ -489,6 +495,8 @@ pub struct EngineOverrides {
     pub min_conf: Option<f64>,
     pub act_db: Option<f64>,
     pub auto_gate: Option<bool>,
+    pub single_wait: Option<bool>,
+    pub early_emit: Option<bool>,
 }
 
 impl EngineOverrides {
@@ -502,6 +510,12 @@ impl EngineOverrides {
         }
         if let Some(v) = self.act_db {
             p.act_db = v.clamp(-75.0, -15.0);
+        }
+        if let Some(v) = self.single_wait {
+            p.single_wait = v;
+        }
+        if let Some(v) = self.early_emit {
+            p.early_emit = v;
         }
     }
 }
@@ -575,6 +589,12 @@ impl Engine {
             }
             if let Some(v) = ov.refr_s {
                 nuc.p.refr_pf = refr_pf_from_secs(v);
+            }
+            if let Some(v) = ov.single_wait {
+                nuc.p.single_wait = v;
+            }
+            if let Some(v) = ov.early_emit {
+                nuc.p.early_emit = v;
             }
         }
         if let Some(b) = ov.auto_gate {
@@ -892,6 +912,12 @@ pub struct NucleiParams {
     pub hold_max_depth: f64, // Only shallow-valley confirmed nuclei are held (a deep valley is a real boundary and emits immediately)
     /// Absolute cosine floor (same as EngineParams.min_conf; the hit criterion on the production nuclei path)
     pub min_conf: f64,
+    /// Hold a single-syllable hit for this many 10 ms frames while a longer command can claim it.
+    pub single_wait_frames: usize,
+    /// "Single-syllable commands wait briefly" runtime switch.
+    pub single_wait: bool,
+    /// "Emit a multi-syllable command as soon as only one candidate remains" runtime switch.
+    pub early_emit: bool,
     pub ident_back_sec: f64, // Identity window [τ − ident_back_sec, τ + ident_fwd_sec]
     pub ident_fwd_sec: f64,
     pub act_db: f64,
@@ -914,6 +940,8 @@ impl NucleiParams {
         np.refr_pf = refr_pf_from_secs(v.refr_s);
         np.min_conf = v.min_conf;
         np.act_db = v.act_db;
+        np.single_wait = v.single_wait;
+        np.early_emit = v.early_emit;
         np
     }
 }
@@ -950,6 +978,9 @@ impl Default for NucleiParams {
             ident_fwd_sec: ident_fwd_sec_env(),
             act_db: -40.0,
             min_conf: min_conf_default(),
+            single_wait_frames: 30,
+            single_wait: false,
+            early_emit: false,
         }
     }
 }

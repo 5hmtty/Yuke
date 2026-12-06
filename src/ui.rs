@@ -115,6 +115,10 @@ struct Settings {    hotkey: String,             // Key toggle hotkey (e.g. "CTR
     act_gate_db: f64,
     act_gate_auto: bool,
     frame_mean_norm: bool,
+    /// Hold a single-syllable hit briefly so a longer command can claim the same nucleus.
+    single_wait: bool,
+    /// Emit a multi-syllable command as soon as only one candidate remains.
+    early_emit: bool,
     aec_mode: u8,
     /// Response speed: identity-window right lookahead (seconds). One of
     /// 0 / 0.02 / 0.04 / 0.08 / 0.13; applies after a restart.
@@ -151,6 +155,8 @@ impl Default for Settings {
             act_gate_db: -50.0,
             act_gate_auto: true,
             frame_mean_norm: true,
+            single_wait: false,
+            early_emit: false,
             aec_mode: 0,
             ident_fwd_sec: 0.04,
             noise_model: false,
@@ -237,6 +243,8 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
         frame_mean_norm: g("frame_mean_norm")
             .and_then(|x| x.as_bool())
             .unwrap_or(true),
+        single_wait: g("single_wait").and_then(|x| x.as_bool()).unwrap_or(false),
+        early_emit: g("early_emit").and_then(|x| x.as_bool()).unwrap_or(false),
         aec_mode: g("aec_mode")
             .and_then(|x| x.as_u64())
             .map(|n| match n as u8 {
@@ -1089,6 +1097,8 @@ impl ViqApp {
             min_conf: Some(self.settings.v2_min_conf),
             act_db: Some(self.settings.act_gate_db),
             auto_gate: Some(self.settings.act_gate_auto),
+            single_wait: Some(self.settings.single_wait),
+            early_emit: Some(self.settings.early_emit),
         };
         let spawned = std::thread::Builder::new()
             .name("engine-load".into())
@@ -2269,6 +2279,8 @@ impl ViqApp {
             "frame_mean_norm".into(),
             serde_json::json!(s.frame_mean_norm),
         );
+        o.insert("single_wait".into(), serde_json::json!(s.single_wait));
+        o.insert("early_emit".into(), serde_json::json!(s.early_emit));
         o.insert("aec_mode".into(), serde_json::json!(s.aec_mode));
         o.insert("vad_gate".into(), serde_json::json!(s.vad_gate));
         o.insert("sv_gate".into(), serde_json::json!(s.sv_gate));

@@ -406,12 +406,16 @@ pub mod k {
     pub const UI_CHK_AUTO_GATE: &str = "ui_chk_auto_gate";
     /// Recognition boost
     pub const UI_CHK_BOOST_RECOGNITION: &str = "ui_chk_boost_recognition";
+    /// Early multi-syllable trigger
+    pub const UI_CHK_EARLY_EMIT: &str = "ui_chk_early_emit";
     /// Noise-robust model
     pub const UI_CHK_NOISE_MODEL: &str = "ui_chk_noise_model";
     /// Non-voice rejection
     pub const UI_CHK_NONVOICE_REJECT: &str = "ui_chk_nonvoice_reject";
     /// Pin checked on top
     pub const UI_CHK_PIN_CHECKED: &str = "ui_chk_pin_checked";
+    /// Wait for single-syllable
+    pub const UI_CHK_SINGLE_WAIT: &str = "ui_chk_single_wait";
     /// Speaker verification
     pub const UI_CHK_SPEAKER_VERIFY: &str = "ui_chk_speaker_verify";
     /// Audio
