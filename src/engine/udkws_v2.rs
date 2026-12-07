@@ -184,8 +184,8 @@ pub(crate) fn ident_win_fingerprint() -> u32 {
     }
 }
 
-/// "Optimise recognition" switch (env `VIQ_V2_FRAME_MEAN_NORM`, bridged from settings.frame_mean_norm).
-/// Called on every hot path, so it caches in a OnceLock and reads once per process (**changing it requires restarting Yuke**).
+/// Frame-level mean normalization (env `VIQ_V2_FRAME_MEAN_NORM`; always on for the app, kept as a knob for experiments).
+/// Called on every hot path, so it caches in a OnceLock and reads once per process.
 pub(crate) fn frame_mean_norm() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
     *F.get_or_init(|| {

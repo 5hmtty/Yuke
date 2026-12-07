@@ -1439,15 +1439,6 @@ impl ViqApp {
     pub(super) fn exec_confirm(&mut self, conf: Confirm) {
         match conf {
             Confirm::RegenAll { .. } => self.start_proto_full(),
-            // "Optimise recognition": persists and prompts for a restart; it does not regenerate on the spot (both directions alike).
-            // Either direction invalidates the templates (the cache version includes the switch) and a full rebuild happens at load time, at equal cost;
-            // and this process's front end is locked by a OnceLock (udkws_v2::frame_mean_norm has no setter), so
-            // recomputing now would inevitably use the old one and force another full pass after restart -- one wasted full encode.
-            Confirm::BoostRecognition { enable } => {
-                self.settings.frame_mean_norm = enable;
-                self.persist_settings();
-                self.status = t(k::MSG_BOOST_SWITCH_SAVED);
-            }
             Confirm::NoiseModel { enable } => {
                 self.settings.noise_model = enable;
                 self.persist_settings();
@@ -1521,10 +1512,6 @@ impl ViqApp {
                 Confirm::RegenAll { cmds, recs } => (
                     t(k::UI_BTN_REBUILD_TEMPLATE),
                     crate::tfmt!(k::MSG_CONFIRM_REBUILD_ALL, cmds, recs),
-                ),
-                Confirm::BoostRecognition { .. } => (
-                    t(k::UI_CHK_BOOST_RECOGNITION),
-                    t(k::MSG_CONFIRM_BOOST_REGEN),
                 ),
                 Confirm::NoiseModel { .. } => {
                     (t(k::UI_CHK_NOISE_MODEL), t(k::MSG_CONFIRM_NOISE_MODEL))

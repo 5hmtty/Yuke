@@ -114,7 +114,6 @@ struct Settings {    hotkey: String,             // Key toggle hotkey (e.g. "CTR
     refr_s: f64, // Repeat guard (emission-level refractory, seconds; default 0.15; 0 = off)
     act_gate_db: f64,
     act_gate_auto: bool,
-    frame_mean_norm: bool,
     /// Hold a single-syllable hit briefly so a longer command can claim the same nucleus.
     single_wait: bool,
     /// Emit a multi-syllable command as soon as only one candidate remains.
@@ -154,7 +153,6 @@ impl Default for Settings {
             refr_s: 0.15,
             act_gate_db: -50.0,
             act_gate_auto: true,
-            frame_mean_norm: true,
             single_wait: false,
             early_emit: false,
             aec_mode: 0,
@@ -240,9 +238,6 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
         act_gate_auto: g("act_gate_auto")
             .and_then(|x| x.as_bool())
             .unwrap_or(d.act_gate_auto),
-        frame_mean_norm: g("frame_mean_norm")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(true),
         single_wait: g("single_wait").and_then(|x| x.as_bool()).unwrap_or(false),
         early_emit: g("early_emit").and_then(|x| x.as_bool()).unwrap_or(false),
         aec_mode: g("aec_mode")
@@ -309,10 +304,6 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
 enum Confirm {
     /// Regenerate every pronunciation template (heavy but non-destructive: old templates remain until generation succeeds)
     RegenAll { cmds: usize, recs: usize },
-    /// "Optimise recognition": switching this switches the front end, so existing templates were built from a different
-    /// source and must be regenerated before it takes effect -- in both directions. Enabling and disabling both ask for
-    /// confirmation; confirm = persist + prompt for restart (the rebuild happens automatically at load); cancel = the checkbox rolls back.
-    BoostRecognition { enable: bool },
     /// Noise-robust model: switching changes the embedding space, so every template must be rebuilt; confirmation persists the setting and the rebuild happens automatically at load after restart.
     NoiseModel { enable: bool },
 }
@@ -1304,9 +1295,7 @@ impl ViqApp {
     /// background thread and replace only its entry in embed_proto_v2.json; then reload the engine automatically.
     /// The front-end switch changed but this process has not restarted yet (settings disagree with the value locked in-process). Pure predicate.
     fn template_params_pending_restart(&self) -> bool {
-        self.settings.frame_mean_norm != crate::engine::udkws_v2::frame_mean_norm()
-            || (self.settings.ident_fwd_sec - crate::engine::udkws_v2::ident_fwd_sec_env()).abs()
-                > 1e-9
+        (self.settings.ident_fwd_sec - crate::engine::udkws_v2::ident_fwd_sec_env()).abs() > 1e-9
             || self.settings.noise_model != crate::engine::udkws_v2::noise_encoder_on()
     }
 
@@ -2275,10 +2264,8 @@ impl ViqApp {
         o.insert("act_gate_db".into(), serde_json::json!(s.act_gate_db));
         o.insert("refr_s".into(), serde_json::json!(s.refr_s));
         o.insert("act_gate_auto".into(), serde_json::json!(s.act_gate_auto));
-        o.insert(
-            "frame_mean_norm".into(),
-            serde_json::json!(s.frame_mean_norm),
-        );
+        // Retired: frame-level mean normalization is always on now.
+        o.remove("frame_mean_norm");
         o.insert("single_wait".into(), serde_json::json!(s.single_wait));
         o.insert("early_emit".into(), serde_json::json!(s.early_emit));
         o.insert("aec_mode".into(), serde_json::json!(s.aec_mode));
@@ -3650,58 +3637,6 @@ mod tests {
         let _ = std::fs::remove_dir_all("PROBE_TEST_DIR_SETTINGS");
     }
 
-    /// The "optimise recognition" confirmation dialog: enabling and disabling take the same path -- persist + prompt for a restart,
-    /// neither regenerating templates on the spot (this process's front end is locked by a OnceLock, so recomputing would use the old one;
-    /// both directions invalidate the templates, and the rebuild happens automatically at load).
-    #[test]
-    fn boost_confirm_persists_both_directions_without_regenerating() {
-        std::fs::create_dir_all("PROBE_TEST_DIR_BOOST").unwrap();
-        let mut app = ViqApp::new("PROBE_TEST_DIR_BOOST");
-        app.stop_hotkey_thread();
-        app.hotkey_manager = None;
-
-        // on -> off
-        app.settings.frame_mean_norm = true;
-        app.exec_confirm(Confirm::BoostRecognition { enable: false });
-        assert!(
-            !app.settings.frame_mean_norm,
-            "the off direction must persist"
-        );
-        assert!(
-            app.proto_job.is_none(),
-            "the off direction must not regenerate in place"
-        );
-        assert_eq!(
-            app.status,
-            t(k::MSG_BOOST_SWITCH_SAVED),
-            "both directions show the same message"
-        );
-        assert_eq!(
-            load_settings().0.frame_mean_norm,
-            false,
-            "off must be persisted"
-        );
-
-        // off -> on: likewise no regeneration
-        app.exec_confirm(Confirm::BoostRecognition { enable: true });
-        assert!(
-            app.settings.frame_mean_norm,
-            "the on direction must persist"
-        );
-        assert!(
-            app.proto_job.is_none(),
-            "the on direction must likewise not regenerate in place"
-        );
-        assert_eq!(
-            load_settings().0.frame_mean_norm,
-            true,
-            "on must be persisted"
-        );
-
-        let _ = std::fs::remove_file(crate::config_path("settings.json"));
-        let _ = std::fs::remove_dir_all("PROBE_TEST_DIR_BOOST");
-    }
-
     /// Guard: while template parameters have changed and no restart has happened, both template-generation entry points must block and prompt for a restart.
     #[test]
     fn regen_blocked_when_template_params_pending_restart() {
@@ -3709,7 +3644,7 @@ mod tests {
         let mut app = ViqApp::new("PROBE_TEST_DIR_FEGUARD");
         app.stop_hotkey_thread();
         app.hotkey_manager = None;
-        app.settings.frame_mean_norm = !crate::engine::udkws_v2::frame_mean_norm();
+        app.settings.noise_model = !crate::engine::udkws_v2::noise_encoder_on();
         assert!(
             app.template_params_pending_restart(),
             "this must count as a pending-restart state"

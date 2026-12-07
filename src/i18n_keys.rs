@@ -94,8 +94,6 @@ pub mod k {
     pub const MSG_APPLIED_NEXT_START: &str = "msg_applied_next_start";
     /// Auto-started recognition
     pub const MSG_AUTO_STARTED: &str = "msg_auto_started";
-    /// Recognition boost switched. Templates will be rebuilt after you restart Yuke.
-    pub const MSG_BOOST_SWITCH_SAVED: &str = "msg_boost_switch_saved";
     /// New command added — type its name in the first row (or record / set the key first)
     pub const MSG_CMD_ADDED: &str = "msg_cmd_added";
     /// No name given — auto-named "{name}"
@@ -120,8 +118,6 @@ pub mod k {
     pub const MSG_CONFIG_CHANGED: &str = "msg_config_changed";
     /// Config changed again while loading
     pub const MSG_CONFIG_CHANGED_WHILE_LOADING: &str = "msg_config_changed_while_loading";
-    /// Turning this switch on or off both require regenerating voice templates.\nTemplates are rebuilt automatically on next launch. Continue?
-    pub const MSG_CONFIRM_BOOST_REGEN: &str = "msg_confirm_boost_regen";
     /// Switching the recognition model requires rebuilding all voice templates.\nThey will rebuild automatically after restarting Yuke. Continue?
     pub const MSG_CONFIRM_NOISE_MODEL: &str = "msg_confirm_noise_model";
     /// Rebuild all voice templates?\n{cmds} commands / {recs} recordings
@@ -404,9 +400,7 @@ pub mod k {
     pub const UI_BTN_TEXT_EDIT: &str = "ui_btn_text_edit";
     /// Auto-adjust activation gate
     pub const UI_CHK_AUTO_GATE: &str = "ui_chk_auto_gate";
-    /// Recognition boost
-    pub const UI_CHK_BOOST_RECOGNITION: &str = "ui_chk_boost_recognition";
-    /// Early multi-syllable trigger
+    /// Trigger multi-syllable commands early
     pub const UI_CHK_EARLY_EMIT: &str = "ui_chk_early_emit";
     /// Noise-robust model
     pub const UI_CHK_NOISE_MODEL: &str = "ui_chk_noise_model";
@@ -414,7 +408,7 @@ pub mod k {
     pub const UI_CHK_NONVOICE_REJECT: &str = "ui_chk_nonvoice_reject";
     /// Pin checked on top
     pub const UI_CHK_PIN_CHECKED: &str = "ui_chk_pin_checked";
-    /// Wait for single-syllable
+    /// Delay single-syllable commands
     pub const UI_CHK_SINGLE_WAIT: &str = "ui_chk_single_wait";
     /// Speaker verification
     pub const UI_CHK_SPEAKER_VERIFY: &str = "ui_chk_speaker_verify";
@@ -432,6 +426,8 @@ pub mod k {
     pub const UI_HINT_APP_TAGLINE: &str = "ui_hint_app_tagline";
     /// Input-mapping tool: follow the target game's terms of service — account risk is yours. Sends standard keyboard events only; no memory reading, no injection.
     pub const UI_HINT_DISCLAIMER_KEYS: &str = "ui_hint_disclaimer_keys";
+    /// Fire a multi-syllable command as soon as only one candidate remains, without waiting for the final syllable.
+    pub const UI_HINT_EARLY_EMIT: &str = "ui_hint_early_emit";
     /// manual gate is the starting point
     pub const UI_HINT_GATE_MANUAL_START: &str = "ui_hint_gate_manual_start";
     /// Activation gate: -75 to -15 (blank = -50)
@@ -484,6 +480,8 @@ pub mod k {
     pub const UI_HINT_REFRACTORY: &str = "ui_hint_refractory";
     /// Faster feels snappier; slower is more accurate. Restart to apply; templates rebuild automatically.
     pub const UI_HINT_RESPONSIVENESS: &str = "ui_hint_responsiveness";
+    /// Hold a single-syllable hit briefly so a matching multi-syllable command can take priority.
+    pub const UI_HINT_SINGLE_WAIT: &str = "ui_hint_single_wait";
     /// Presses the key once on trigger
     pub const UI_HINT_TAP: &str = "ui_hint_tap";
     /// Key-down duration (ms)
