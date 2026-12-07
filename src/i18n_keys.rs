@@ -118,8 +118,6 @@ pub mod k {
     pub const MSG_CONFIG_CHANGED: &str = "msg_config_changed";
     /// Config changed again while loading
     pub const MSG_CONFIG_CHANGED_WHILE_LOADING: &str = "msg_config_changed_while_loading";
-    /// Switching the recognition model requires rebuilding all voice templates.\nThey will rebuild automatically after restarting Yuke. Continue?
-    pub const MSG_CONFIRM_NOISE_MODEL: &str = "msg_confirm_noise_model";
     /// Rebuild all voice templates?\n{cmds} commands / {recs} recordings
     pub const MSG_CONFIRM_REBUILD_ALL: &str = "msg_confirm_rebuild_all";
     /// Current selection differs from the group — click again to confirm switching (unsaved selections will be overwritten)
@@ -210,7 +208,7 @@ pub mod k {
     pub const MSG_MUTEX_SELECTED: &str = "msg_mutex_selected";
     /// "{cmd}" has no recordings — record first, then build the voice template
     pub const MSG_NO_RECS_BUILD_TEMPLATE: &str = "msg_no_recs_build_template";
-    /// Recognition model switched — all voice templates will rebuild automatically after restart
+    /// Model switched; takes effect after a Yuke restart
     pub const MSG_NOISE_MODEL_SAVED: &str = "msg_noise_model_saved";
     /// Windows on-screen keyboard opened (osk.exe)
     pub const MSG_OSK_OPENED: &str = "msg_osk_opened";
@@ -484,7 +482,7 @@ pub mod k {
     pub const UI_HINT_NO_OTHER_CMDS: &str = "ui_hint_no_other_cmds";
     /// No recordings yet — click "Record" and say it 3-5 times
     pub const UI_HINT_NO_RECS: &str = "ui_hint_no_recs";
-    /// Use the noise-robust encoder (steadier in noise, slightly worse in quiet). After switching, restart Yuke and templates rebuild automatically.
+    /// Uses the denoising model (steadier in noise, slightly worse in quiet).
     pub const UI_HINT_NOISE_MODEL: &str = "ui_hint_noise_model";
     /// Press a key…
     pub const UI_HINT_PRESS_KEY: &str = "ui_hint_press_key";

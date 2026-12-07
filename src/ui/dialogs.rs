@@ -1437,11 +1437,6 @@ impl ViqApp {
     pub(super) fn exec_confirm(&mut self, conf: Confirm) {
         match conf {
             Confirm::RegenAll { .. } => self.start_proto_full(),
-            Confirm::NoiseModel { enable } => {
-                self.settings.noise_model = enable;
-                self.persist_settings();
-                self.status = t(k::MSG_NOISE_MODEL_SAVED);
-            }
         }
     }
 
@@ -1710,9 +1705,7 @@ impl ViqApp {
                     t(k::UI_BTN_REBUILD_TEMPLATE),
                     crate::tfmt!(k::MSG_CONFIRM_REBUILD_ALL, cmds, recs),
                 ),
-                Confirm::NoiseModel { .. } => {
-                    (t(k::UI_CHK_NOISE_MODEL), t(k::MSG_CONFIRM_NOISE_MODEL))
-                }
+
             };
             let mut exec = false;
             egui::Window::new(title)

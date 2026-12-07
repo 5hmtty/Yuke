@@ -1075,7 +1075,11 @@ impl ViqApp {
                             pad_to_value_edge(ui);
                             let mut n = self.settings.noise_model;
                             if ui.checkbox(&mut n, "").changed() {
-                                self.confirm = Some(Confirm::NoiseModel { enable: n });
+                                // No confirmation: the templates are rebuilt from the recordings on the
+                                // next start, and that costs seconds rather than minutes.
+                                self.settings.noise_model = n;
+                                self.persist_settings();
+                                self.status = t(k::MSG_NOISE_MODEL_SAVED);
                             }
                             ui.label("ⓘ").on_hover_text(t(k::UI_HINT_NOISE_MODEL));
                         });

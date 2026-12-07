@@ -372,8 +372,6 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
 enum Confirm {
     /// Regenerate every pronunciation template (heavy but non-destructive: old templates remain until generation succeeds)
     RegenAll { cmds: usize, recs: usize },
-    /// Noise-robust model: switching changes the embedding space, so every template must be rebuilt; confirmation persists the setting and the rebuild happens automatically at load after restart.
-    NoiseModel { enable: bool },
 }
 
 /// Double-click delete arming state: the first click arms it (the button turns red with "confirm delete"), the second executes;
