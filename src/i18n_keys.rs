@@ -398,8 +398,6 @@ pub mod k {
     pub const UI_BTN_TEXT_EDIT: &str = "ui_btn_text_edit";
     /// Auto-adjust activation gate
     pub const UI_CHK_AUTO_GATE: &str = "ui_chk_auto_gate";
-    /// Trigger multi-syllable commands early
-    pub const UI_CHK_EARLY_EMIT: &str = "ui_chk_early_emit";
     /// Noise-robust model
     pub const UI_CHK_NOISE_MODEL: &str = "ui_chk_noise_model";
     /// Non-voice rejection
@@ -424,8 +422,6 @@ pub mod k {
     pub const UI_HINT_APP_TAGLINE: &str = "ui_hint_app_tagline";
     /// Input-mapping tool: follow the target game's terms of service — account risk is yours. Sends standard keyboard events only; no memory reading, no injection.
     pub const UI_HINT_DISCLAIMER_KEYS: &str = "ui_hint_disclaimer_keys";
-    /// Fire a multi-syllable command as soon as only one candidate remains, without waiting for the final syllable.
-    pub const UI_HINT_EARLY_EMIT: &str = "ui_hint_early_emit";
     /// Auto gate (live)
     pub const UI_HINT_GATE_AUTO_CURRENT: &str = "ui_hint_gate_auto_current";
     /// Activation gate: -75 to -15 (blank = -50)

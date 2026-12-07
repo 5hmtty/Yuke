@@ -1087,22 +1087,6 @@ impl ViqApp {
                             }
                         });
                         ui.end_row();
-                        // Early emission: fire a multi-syllable command once a single candidate is left.
-                        ui.label(t(k::UI_CHK_EARLY_EMIT))
-                            .on_hover_text(t(k::UI_HINT_EARLY_EMIT));
-                        ui.horizontal(|ui| {
-                            ui.add_space(160.0 - ui.spacing().icon_width);
-                            let mut b = self.settings.early_emit;
-                            if ui.checkbox(&mut b, "").changed() {
-                                self.settings.early_emit = b;
-                                self.persist_settings();
-                                self.apply_live_tuning(crate::udkws_v2::EngineOverrides {
-                                    early_emit: Some(b),
-                                    ..Default::default()
-                                });
-                            }
-                        });
-                        ui.end_row();
 
                         // -- General --
                         ui.vertical(|ui| {
