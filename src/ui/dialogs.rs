@@ -203,17 +203,6 @@ impl ViqApp {
         }
         ui.separator();
 
-        // The tips line keeps its height after the first take ever recorded: letting it vanish
-        // moved every control below (including the record button) under the cursor.
-        if self.rec_counts.values().any(|&n| n > 0) {
-            ui.allocate_space(egui::vec2(
-                0.0,
-                ui.text_style_height(&egui::TextStyle::Body),
-            ));
-        } else {
-            ui.colored_label(WARN_COLOR, t(k::UI_HINT_NO_RECS));
-        }
-
         let mut mode_sel = cur_mode.clone();
         ui.horizontal(|ui| {
             ui.label(t(k::UI_LBL_TRIGGER_MODE));
@@ -484,6 +473,11 @@ impl ViqApp {
             ui.label(t(k::UI_LBL_RECORDINGS));
             super::pages::count_badge(ui, self.rec_list.len());
         });
+        // Shown once, under the action row: hiding it here cannot move the record button, and once
+        // any take exists the line disappears for good instead of leaving a gap.
+        if !self.rec_counts.values().any(|&n| n > 0) {
+            ui.colored_label(WARN_COLOR, t(k::UI_HINT_NO_RECS));
+        }
         let list_h = (ui.available_height() - 44.0).max(60.0);
         let rh = ui.spacing().interact_size.y;
         if let Some((col, desc)) = self.rec_sort {
