@@ -159,12 +159,16 @@ fn engine_overrides_apply_and_clamp() {
         min_conf: Some(0.8),
         act_db: Some(-58.0),
         auto_gate: Some(true),
+        single_wait: Some(true),
+        early_emit: Some(true),
         ..Default::default()
     }
     .apply_to(&mut p);
     assert_eq!(p.refr_s, 0.15);
     assert_eq!(p.min_conf, 0.8);
     assert_eq!(p.act_db, -58.0);
+    assert!(p.single_wait);
+    assert!(p.early_emit);
     // Out-of-range clamping (the same rule as the settings-page input validation)
     EngineOverrides {
         refr_s: Some(9.0),
@@ -183,6 +187,36 @@ fn engine_overrides_apply_and_clamp() {
     assert_eq!(q.refr_s, base_refr);
     assert_eq!(q.min_conf, base_min);
     assert_eq!(q.act_db, base_gate);
+}
+
+/// Runtime auto-gate toggle: on starts from the conservative floor (and may jump on the next tick);
+/// off returns to the manual value instead of keeping whatever the auto gate last chose.
+#[test]
+fn auto_gate_toggle_resets_gate() {
+    let mut eng = live_golden_engine(1, 3);
+    eng.p.act_db = -50.0;
+    eng.nuc.as_mut().unwrap().p.act_db = -50.0;
+    eng.auto_adjusted = true;
+    eng.apply_live_tuning(&EngineOverrides {
+        auto_gate: Some(true),
+        ..Default::default()
+    });
+    assert!(eng.auto_gate_on);
+    assert_eq!(eng.p.act_db, crate::auto_gate::START_GATE);
+    assert_eq!(
+        eng.nuc.as_ref().unwrap().p.act_db,
+        crate::auto_gate::START_GATE
+    );
+    assert!(!eng.auto_adjusted, "the next tick may take the aggressive path");
+
+    eng.apply_live_tuning(&EngineOverrides {
+        auto_gate: Some(false),
+        act_db: Some(-50.0),
+        ..Default::default()
+    });
+    assert!(!eng.auto_gate_on);
+    assert_eq!(eng.p.act_db, -50.0);
+    assert_eq!(eng.nuc.as_ref().unwrap().p.act_db, -50.0);
 }
 
 // -- Unit tests for the nucleus-counting pure functions (synthetic envelopes with known counts) --
@@ -277,6 +311,9 @@ fn live_golden_engine(exp_nuclei: usize, hold_frames: usize) -> Engine {
                 med_rows: 10.0,
                 exp_nuclei,
                 seq: None,
+                rows: vec![],
+                phrase_len: 0,
+                force_single: false,
             }],
             char_dur_prior: 0.32,
         },
@@ -457,10 +494,10 @@ fn live_identity_rejection_releases_the_queue_without_stalling_stage() {
     assert_eq!(eng.rejected, 1);
 }
 
-/// Two nuclei in one burst with exp_nuclei = 2 (hold off): both are judged, staged and merged into
-/// one grouped Accepted (score = max, start = first, end = last).
+/// A command without a sequence template is an L=1 reference: the first nucleus fires, and the
+/// second nucleus inside the refractory watermark is swallowed (the old exp>1 grouping is gone).
 #[test]
-fn live_golden_two_nuclei_grouped_into_one_accepted() {
+fn live_golden_two_nuclei_without_sequence_fire_once() {
     if !repo_encoder().exists() {
         println!("skipped (the repository has no encoder under assets/model)");
         return;
@@ -479,10 +516,14 @@ fn live_golden_two_nuclei_grouped_into_one_accepted() {
     ]);
     live_golden_seed(&mut eng, &env);
 
-    // First advance: both nuclei are counted (frames 94, 144). The first identity window [10, 14) is
-    // available and staged; the second ([16, 20)) waits for its rows.
+    // First advance: the first identity window is available and the L=1 command fires.
     eng.advance_nuclei_live(false);
-    assert!(eng.accepted.is_empty());
+    assert_eq!(eng.accepted.len(), 1, "accepted={:?}", eng.accepted);
+    let a = &eng.accepted[0];
+    assert_eq!((a.peak_frame, a.cmd), (94, 0));
+    assert!((a.score - 0.85).abs() < 1e-4, "identity score={}", a.score);
+    assert!((a.start_sec - 0.90f32).abs() < 1e-5, "start={}", a.start_sec);
+    assert!((a.end_sec - 0.98f32).abs() < 1e-5, "end={}", a.end_sec);
     assert_eq!(
         live_ref(&eng).pending_ident,
         vec![PendingNucleus {
@@ -490,22 +531,15 @@ fn live_golden_two_nuclei_grouped_into_one_accepted() {
             burst_seq: 1
         }]
     );
-    assert!(live_ref(&eng).burst.is_some());
 
-    // Second advance: rows flush, the burst closes, the second nucleus is judged and the two-nucleus
-    // staging run reaches exp_nuclei = 2 -> merged into one Accepted.
+    // Second advance: the second nucleus is inside the refractory watermark and is swallowed.
     live_golden_flush_rows(&mut eng);
     eng.advance_nuclei_live(false);
     assert_eq!(eng.accepted.len(), 1, "accepted={:?}", eng.accepted);
-    let a = &eng.accepted[0];
-    assert_eq!((a.peak_frame, a.cmd), (94, 0));
-    assert!((a.score - 0.85).abs() < 1e-4, "identity score={}", a.score);
-    assert!((a.start_sec - 0.90f32).abs() < 1e-5, "start={}", a.start_sec);
-    assert!((a.end_sec - 1.48f32).abs() < 1e-5, "end={}", a.end_sec);
     assert_eq!(eng.rejected, 0);
     {
         let nuc = eng.nuc.as_ref().expect("nuclei state");
-        assert_eq!(nuc.refr_until_pf, 94 + 57);
+        assert_eq!(nuc.refr_until_pf, 144 + 57);
         assert!(
             nuc.single_durs.is_empty(),
             "two nuclei are not a single-character duration sample"
@@ -715,7 +749,10 @@ fn construction_builds_nuclei_state_and_the_cache_reproduces_it() {
         "each centroid is one encoder embedding"
     );
     let e = t.exp_nuclei;
-    assert!(e >= 1, "expected nuclei is at least 1 (got {e})");
+    assert_eq!(
+        e, 2,
+        "the two-burst fixture must be counted by the same causal counter the live path uses"
+    );
     assert_eq!(
         t.seq.is_some(),
         e >= 2,

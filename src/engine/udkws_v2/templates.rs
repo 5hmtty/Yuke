@@ -7,14 +7,16 @@
 //! The read side (identity matching against those centroids) lives in `identity.rs`; the runtime
 //! container is `NucleiTemplates` in the parent module; persistence is `nuclei_cache` / `proto_io`.
 
+use super::align::St8Accum;
+use super::counter::{causal_bandpass_db_env, count_causal_nuclei};
+use super::front::FrontEnd;
 use super::kernels::{
-    act_flags_10ms_adaptive, act_flags_10ms_rel, active_range_secs, count_nuclei, energy_db_env,
-    l2_normalize, median_of, sos_filt_filt,
+    act_flags_10ms_adaptive, act_flags_10ms_rel, active_range_secs, burst_start_causal,
+    l2_normalize, median_of,
 };
-use super::{Encoder256, EngineParams, NucleiParams, log_mel_amp_fbank};
-use crate::features::{MEL_BINS, TARGET_SAMPLE_RATE, resample_linear};
+use super::{Encoder256, EngineParams, NucleiParams};
+use crate::features::{TARGET_SAMPLE_RATE, resample_linear};
 use anyhow::Context;
-use ndarray::Array2;
 
 pub(crate) fn classify_recording(fname: &str, ids: &[String]) -> String {
     let mut best: Option<&str> = None;
@@ -28,44 +30,6 @@ pub(crate) fn classify_recording(fname: &str, ids: &[String]) -> String {
         Some(id) => id.to_string(),
         None => fname.split('_').next().unwrap_or("").to_string(),
     }
-}
-
-/// 80 ms grid row accumulator for run_stream8: dedupe by frame group of 8 and keep the row from the latest chunk (fullest context).
-/// Equivalent to v1's "audio queue + model output queue": model rows are keyed by **audio group number g**, not by
-/// production time; audio frames [8g, 8g+8) correspond to that row, and the consumer takes rows and activity frames by the same g.
-/// Offline run_stream8 (used for enrolment and template encoding): feats -> (rows8, secs8); secs = 0.08·g + 0.04.
-fn encode_rows8_offline(
-    enc: &mut Encoder256,
-    feats: &[Vec<f32>],
-) -> anyhow::Result<(Vec<Vec<f32>>, Vec<f64>)> {
-    let t = feats.len();
-    let mut best: std::collections::BTreeMap<usize, Vec<f32>> = Default::default();
-    if t >= 8 {
-        let mut start = 0usize;
-        while start < t {
-            let end = (start + enc.chunk_frames).min(t);
-            let n = end - start;
-            let mut chunk = Array2::<f32>::zeros((enc.chunk_frames, MEL_BINS));
-            for i in 0..n {
-                let row = &feats[start + i];
-                for b in 0..MEL_BINS {
-                    chunk[[i, b]] = row[b];
-                }
-            }
-            let rows = enc.run_chunk(&chunk, n as i64)?;
-            let k = start / 8;
-            for (j, r) in rows.into_iter().enumerate() {
-                let g = k + j;
-                if 8 * (g + 1) <= end {
-                    best.insert(g, r); // Later blocks overwrite
-                }
-            }
-            start += 8;
-        }
-    }
-    let rows: Vec<Vec<f32>> = best.values().cloned().collect();
-    let secs: Vec<f64> = best.keys().map(|&g| 0.08 * g as f64 + 0.04).collect();
-    Ok((rows, secs))
 }
 
 /// Build every command's template plus the syllable-length prior (whole-directory regeneration).
@@ -102,6 +66,12 @@ pub(crate) struct CommandTemplate {
     pub exp_nuclei: usize,
     /// Per-recording character centroids; `None` = not a sequence command (one nucleus, or every split failed)
     pub seq: Option<CmdSeqTemplate>,
+    /// Per-recording 80 ms rows over the active span (each row L2-normalized) -- the row-stream DTW reference
+    pub rows: Vec<Vec<Vec<f32>>>,
+    /// Command length in characters, filled by `construct::plan_templates` (not persisted in the cache)
+    pub phrase_len: usize,
+    /// The user forced single-nucleus emission (`multi_nuclei == false`); filled by `plan_templates`
+    pub force_single: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -144,17 +114,25 @@ pub(crate) fn build_nuclei_template_for_cmd(
     let mut all_rows: Vec<Vec<f32>> = Vec::new();
     let mut rec_cnt: Vec<f64> = Vec::new();
     let mut seq_recs: Vec<Vec<Vec<f32>>> = Vec::new();
+    let mut rows_recs: Vec<Vec<Vec<f32>>> = Vec::new();
     let mut nuclei_counts: Vec<f64> = Vec::new();
     for f in &files {
         // L1 dual-compatible read: recordings are ciphertext in the release form (recordings::read_wav_auto detects the magic)
         let (sr, samples) = crate::recordings::read_wav_auto(f)
             .map_err(|e| anyhow::anyhow!("failed to read {f:?}: {e}"))?;
         let samples = resample_linear(&samples, sr, TARGET_SAMPLE_RATE);
-        let feats = log_mel_amp_fbank(&samples);
         // Template-side activity range: the same relative criterion the live path uses (kernel `act_flags_10ms_rel`)
         let (a_s, b_s) = active_range_secs(&act_flags_10ms_rel(&samples));
         enc.reset_state();
-        let (rows8, secs8) = encode_rows8_offline(enc, &feats)?;
+        let mut front = FrontEnd::new();
+        let mut st8 = St8Accum::new();
+        front.push_samples(&samples, &vp, enc, Some(&mut st8));
+        front.pump(enc, Some(&mut st8), true);
+        st8.finish();
+        let rows8 = &st8.rows;
+        let secs8: Vec<f64> = (0..rows8.len())
+            .map(|i| 0.08 * (st8.head_base + i) as f64 + 0.04)
+            .collect();
         let keep8: Vec<Vec<f32>> = rows8
             .iter()
             .zip(secs8.iter())
@@ -163,55 +141,48 @@ pub(crate) fn build_nuclei_template_for_cmd(
             .collect();
         let keep8_n = keep8.len();
         if keep8_n > 0 {
+            let mut rec_rows = keep8.clone();
+            for r in &mut rec_rows {
+                l2_normalize(r);
+            }
+            rows_recs.push(rec_rows);
             all_rows.extend(keep8);
         }
         let act = act_flags_10ms_adaptive(&samples, &vp);
-        let n_i = if let (Some(a10), Some(b10)) =
-            (act.iter().position(|&x| x), act.iter().rposition(|&x| x))
-        {
-            let f1: Vec<f32> = sos_filt_filt(&samples).iter().map(|&v| v as f32).collect();
-            let env_db = energy_db_env(&f1);
-            let (_, peaks) = count_nuclei(
-                &env_db,
-                a10,
-                b10,
-                p.thr_q,
-                p.rel_db,
-                p.valley_db,
-                p.min_dist_frames,
-                p.smooth_win,
-            );
-            let mut chars: Vec<Vec<f32>> = Vec::with_capacity(peaks.len());
-            for &pf in &peaks {
-                let tau = pf as f64 * 0.01;
-                let (w0, w1) = (tau - p.ident_back_sec, tau + p.ident_fwd_sec);
-                let mut mean = vec![0.0f32; dim];
-                let mut cnt = 0usize;
-                for (r, s) in rows8.iter().zip(secs8.iter()) {
-                    if w0 <= *s && *s <= w1 && a_s <= *s && *s <= b_s {
-                        for (m, x) in mean.iter_mut().zip(r.iter()) {
-                            *m += x;
-                        }
-                        cnt += 1;
-                    }
-                }
-                if cnt > 0 {
-                    for m in mean.iter_mut() {
-                        *m /= cnt as f32;
-                    }
-                    l2_normalize(&mut mean);
-                    chars.push(mean);
-                }
-            }
-            let n_i = peaks.len();
-            // Incomplete character split (empty window) -> that recording stays out of the sequence templates (its count still feeds the median, reflecting the real split)
-            if n_i >= 2 && chars.len() == n_i {
-                seq_recs.push(chars);
-            }
-            n_i
+        let peaks = if let Some(first) = act.iter().position(|&x| x) {
+            let a10 = burst_start_causal(&act, first, p.burst_gap_frames);
+            let env_db = causal_bandpass_db_env(&samples);
+            count_causal_nuclei(&env_db, a10, &p)
         } else {
-            0
+            Vec::new()
         };
+        let mut chars: Vec<Vec<f32>> = Vec::with_capacity(peaks.len());
+        for &pf in &peaks {
+            let tau = pf as f64 * 0.01;
+            let (w0, w1) = (tau - p.ident_back_sec, tau + p.ident_fwd_sec);
+            let mut mean = vec![0.0f32; dim];
+            let mut cnt = 0usize;
+            for (r, s) in rows8.iter().zip(secs8.iter()) {
+                if w0 <= *s && *s <= w1 && a_s <= *s && *s <= b_s {
+                    for (m, x) in mean.iter_mut().zip(r.iter()) {
+                        *m += x;
+                    }
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                for m in mean.iter_mut() {
+                    *m /= cnt as f32;
+                }
+                l2_normalize(&mut mean);
+                chars.push(mean);
+            }
+        }
+        let n_i = peaks.len();
+        // Incomplete character split (empty window) -> that recording stays out of the sequence templates (its count still feeds the median, reflecting the real split)
+        if n_i >= 2 && chars.len() == n_i {
+            seq_recs.push(chars);
+        }
         nuclei_counts.push(n_i as f64);
         if keep8_n > 0 {
             rec_cnt.push(keep8_n as f64);
@@ -253,6 +224,9 @@ pub(crate) fn build_nuclei_template_for_cmd(
             recs: seq_recs,
             n: exp_nuclei,
         }),
+        rows: rows_recs,
+        phrase_len: 0,
+        force_single: false,
         exp_nuclei,
     })
 }

@@ -94,8 +94,6 @@ pub mod k {
     pub const MSG_APPLIED_NEXT_START: &str = "msg_applied_next_start";
     /// Auto-started recognition
     pub const MSG_AUTO_STARTED: &str = "msg_auto_started";
-    /// Recognition boost switched. Templates will be rebuilt after you restart Yuke.
-    pub const MSG_BOOST_SWITCH_SAVED: &str = "msg_boost_switch_saved";
     /// New command added — type its name in the first row (or record / set the key first)
     pub const MSG_CMD_ADDED: &str = "msg_cmd_added";
     /// No name given — auto-named "{name}"
@@ -120,10 +118,6 @@ pub mod k {
     pub const MSG_CONFIG_CHANGED: &str = "msg_config_changed";
     /// Config changed again while loading
     pub const MSG_CONFIG_CHANGED_WHILE_LOADING: &str = "msg_config_changed_while_loading";
-    /// Turning this switch on or off both require regenerating voice templates.\nTemplates are rebuilt automatically on next launch. Continue?
-    pub const MSG_CONFIRM_BOOST_REGEN: &str = "msg_confirm_boost_regen";
-    /// Switching the recognition model requires rebuilding all voice templates.\nThey will rebuild automatically after restarting Yuke. Continue?
-    pub const MSG_CONFIRM_NOISE_MODEL: &str = "msg_confirm_noise_model";
     /// Rebuild all voice templates?\n{cmds} commands / {recs} recordings
     pub const MSG_CONFIRM_REBUILD_ALL: &str = "msg_confirm_rebuild_all";
     /// Current selection differs from the group — click again to confirm switching (unsaved selections will be overwritten)
@@ -182,8 +176,10 @@ pub mod k {
     pub const MSG_KEYS_RESUMED: &str = "msg_keys_resumed";
     /// Launching Windows on-screen keyboard (osk.exe)
     pub const MSG_LAUNCHING_OSK: &str = "msg_launching_osk";
-    /// [{ts}] command "{cmd}" → key {key}{conf} ({count} times, session {sec}s)
+    /// [{ts}] command "{cmd}" → key {key} ({count} times, session {sec}s){conf}
     pub const MSG_LOG_KEY_PRESS: &str = "msg_log_key_press";
+    /// {n} actions
+    pub const MSG_LOG_MACRO_ACTIONS: &str = "msg_log_macro_actions";
     /// [{ts}] macro "{cmd}" ({key}, {count} times, session {sec}s){conf}
     pub const MSG_LOG_MACRO_TRIGGER: &str = "msg_log_macro_trigger";
     /// ↳ mutex-released {key} ({cmd})
@@ -212,7 +208,7 @@ pub mod k {
     pub const MSG_MUTEX_SELECTED: &str = "msg_mutex_selected";
     /// "{cmd}" has no recordings — record first, then build the voice template
     pub const MSG_NO_RECS_BUILD_TEMPLATE: &str = "msg_no_recs_build_template";
-    /// Recognition model switched — all voice templates will rebuild automatically after restart
+    /// Model switched; takes effect after a Yuke restart
     pub const MSG_NOISE_MODEL_SAVED: &str = "msg_noise_model_saved";
     /// Windows on-screen keyboard opened (osk.exe)
     pub const MSG_OSK_OPENED: &str = "msg_osk_opened";
@@ -234,9 +230,9 @@ pub mod k {
     pub const MSG_RECOGNITION_STOPPED: &str = "msg_recognition_stopped";
     /// Recognition stopped (recording saved)
     pub const MSG_RECOGNITION_STOPPED_SAVED: &str = "msg_recognition_stopped_saved";
-    /// ● Recording… {elapsed}s — say "{phrase}"
+    /// ● Recording… {elapsed}s
     pub const MSG_RECORDING_ELAPSED: &str = "msg_recording_elapsed";
-    /// Recording "{cmd}"… (say the word once)
+    /// Recording… (say the word once)
     pub const MSG_RECORDING_IN_PROGRESS: &str = "msg_recording_in_progress";
     /// Re-entry policy set to {mode}
     pub const MSG_REENTRY_SET: &str = "msg_reentry_set";
@@ -304,8 +300,6 @@ pub mod k {
     pub const MSG_WARN_FONT_MISSING: &str = "msg_warn_font_missing";
     /// ⚠ No command enabled yet — recognition will produce no output. Add a command on the Commands tab and build its voice template.
     pub const MSG_WARN_NO_ENABLED: &str = "msg_warn_no_enabled";
-    /// ⚠ No microphone input detected — check system microphone permission / device selection
-    pub const MSG_WARN_NO_MIC: &str = "msg_warn_no_mic";
     /// Warning: 0 commands enabled — recognition started (idle)
     pub const MSG_WARN_ZERO_ENABLED: &str = "msg_warn_zero_enabled";
     /// Yuke
@@ -336,6 +330,8 @@ pub mod k {
     pub const UI_BTN_CONFIRM_DELETE: &str = "ui_btn_confirm_delete";
     /// Copy text
     pub const UI_BTN_COPY_TEXT: &str = "ui_btn_copy_text";
+    /// Manage trigger commands
+    pub const UI_BTN_CUE_MANAGE: &str = "ui_btn_cue_manage";
     /// Delete
     pub const UI_BTN_DELETE: &str = "ui_btn_delete";
     /// Delete group
@@ -350,6 +346,8 @@ pub mod k {
     pub const UI_BTN_GOT_IT: &str = "ui_btn_got_it";
     /// Macro ⤢
     pub const UI_BTN_MACRO_EDIT: &str = "ui_btn_macro_edit";
+    /// Manage cue tones
+    pub const UI_BTN_MANAGE: &str = "ui_btn_manage";
     /// ↓
     pub const UI_BTN_MOVE_DOWN: &str = "ui_btn_move_down";
     /// ↑
@@ -404,16 +402,34 @@ pub mod k {
     pub const UI_BTN_TEXT_EDIT: &str = "ui_btn_text_edit";
     /// Auto-adjust activation gate
     pub const UI_CHK_AUTO_GATE: &str = "ui_chk_auto_gate";
-    /// Recognition boost
-    pub const UI_CHK_BOOST_RECOGNITION: &str = "ui_chk_boost_recognition";
+    /// Play a cue on every trigger
+    pub const UI_CHK_CUE_ENABLED: &str = "ui_chk_cue_enabled";
     /// Noise-robust model
     pub const UI_CHK_NOISE_MODEL: &str = "ui_chk_noise_model";
     /// Non-voice rejection
     pub const UI_CHK_NONVOICE_REJECT: &str = "ui_chk_nonvoice_reject";
     /// Pin checked on top
     pub const UI_CHK_PIN_CHECKED: &str = "ui_chk_pin_checked";
+    /// Delay single-syllable commands
+    pub const UI_CHK_SINGLE_WAIT: &str = "ui_chk_single_wait";
     /// Speaker verification
     pub const UI_CHK_SPEAKER_VERIFY: &str = "ui_chk_speaker_verify";
+    /// Blip
+    pub const UI_CUE_BLIP: &str = "ui_cue_blip";
+    /// Chime
+    pub const UI_CUE_CHIME: &str = "ui_cue_chime";
+    /// Ding
+    pub const UI_CUE_DING: &str = "ui_cue_ding";
+    /// Double
+    pub const UI_CUE_DOUBLE: &str = "ui_cue_double";
+    /// Falling
+    pub const UI_CUE_FALLING: &str = "ui_cue_falling";
+    /// Low pulse
+    pub const UI_CUE_LOWPULSE: &str = "ui_cue_lowpulse";
+    /// Rising
+    pub const UI_CUE_RISING: &str = "ui_cue_rising";
+    /// Toot
+    pub const UI_CUE_TOOT: &str = "ui_cue_toot";
     /// Audio
     pub const UI_HDR_AUDIO: &str = "ui_hdr_audio";
     /// Experimental features
@@ -428,14 +444,16 @@ pub mod k {
     pub const UI_HINT_APP_TAGLINE: &str = "ui_hint_app_tagline";
     /// Input-mapping tool: follow the target game's terms of service — account risk is yours. Sends standard keyboard events only; no memory reading, no injection.
     pub const UI_HINT_DISCLAIMER_KEYS: &str = "ui_hint_disclaimer_keys";
-    /// manual gate is the starting point
-    pub const UI_HINT_GATE_MANUAL_START: &str = "ui_hint_gate_manual_start";
+    /// Auto gate (live)
+    pub const UI_HINT_GATE_AUTO_CURRENT: &str = "ui_hint_gate_auto_current";
     /// Activation gate: -75 to -15 (blank = -50)
     pub const UI_HINT_GATE_RANGE: &str = "ui_hint_gate_range";
     /// Hold while the sound continues
     pub const UI_HINT_HOLD_ROUTE: &str = "ui_hint_hold_route";
     /// Checked: drag to move, drag corners/edges to resize
     pub const UI_HINT_HUD_EDIT: &str = "ui_hint_hud_edit";
+    /// The overlay failed to start; unavailable this session
+    pub const UI_HINT_HUD_FAILED: &str = "ui_hint_hud_failed";
     /// Handled by the macro
     pub const UI_HINT_KEY_BY_MACRO: &str = "ui_hint_key_by_macro";
     /// key (e.g. B or CTRL+H)
@@ -464,7 +482,7 @@ pub mod k {
     pub const UI_HINT_NO_OTHER_CMDS: &str = "ui_hint_no_other_cmds";
     /// No recordings yet — click "Record" and say it 3-5 times
     pub const UI_HINT_NO_RECS: &str = "ui_hint_no_recs";
-    /// Use the noise-robust encoder (steadier in noise, slightly worse in quiet). After switching, restart Yuke and templates rebuild automatically.
+    /// Uses the denoising model (steadier in noise, slightly worse in quiet).
     pub const UI_HINT_NOISE_MODEL: &str = "ui_hint_noise_model";
     /// Press a key…
     pub const UI_HINT_PRESS_KEY: &str = "ui_hint_press_key";
@@ -480,6 +498,8 @@ pub mod k {
     pub const UI_HINT_REFRACTORY: &str = "ui_hint_refractory";
     /// Faster feels snappier; slower is more accurate. Restart to apply; templates rebuild automatically.
     pub const UI_HINT_RESPONSIVENESS: &str = "ui_hint_responsiveness";
+    /// Hold a single-syllable hit briefly so a matching multi-syllable command can take priority.
+    pub const UI_HINT_SINGLE_WAIT: &str = "ui_hint_single_wait";
     /// Presses the key once on trigger
     pub const UI_HINT_TAP: &str = "ui_hint_tap";
     /// Key-down duration (ms)
@@ -498,6 +518,18 @@ pub mod k {
     pub const UI_LBL_AEC: &str = "ui_lbl_aec";
     /// Command
     pub const UI_LBL_CMD: &str = "ui_lbl_cmd";
+    /// Command tones
+    pub const UI_LBL_CUE_TAP: &str = "ui_lbl_cue_tap";
+    /// Toggle commands
+    pub const UI_LBL_CUE_TOGGLE: &str = "ui_lbl_cue_toggle";
+    /// Off
+    pub const UI_LBL_CUE_TOGGLE_OFF: &str = "ui_lbl_cue_toggle_off";
+    /// On
+    pub const UI_LBL_CUE_TOGGLE_ON: &str = "ui_lbl_cue_toggle_on";
+    /// Volume
+    pub const UI_LBL_CUE_VOLUME: &str = "ui_lbl_cue_volume";
+    /// Cue tone
+    pub const UI_LBL_FEEDBACK: &str = "ui_lbl_feedback";
     /// Game window:
     pub const UI_LBL_GAME_WINDOW: &str = "ui_lbl_game_window";
     /// Activation gate (dB):

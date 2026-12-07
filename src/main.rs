@@ -14,6 +14,7 @@ pub use platform::{elevate, keys, single_instance, update};
 
 mod config;
 mod crypto;
+mod feedback;
 mod hud;
 mod i18n_keys;
 mod lang;
@@ -64,14 +65,8 @@ fn apply_settings_env() {
             "VIQ_ACT_GATE_AUTO",
             if gb("act_gate_auto", true) { "1" } else { "0" },
         );
-        std::env::set_var(
-            "VIQ_V2_FRAME_MEAN_NORM",
-            if gb("frame_mean_norm", true) {
-                "1"
-            } else {
-                "0"
-            },
-        );
+        // The user switch is retired: frame-level mean normalization is always on.
+        std::env::set_var("VIQ_V2_FRAME_MEAN_NORM", "1");
         let aec_mode = v
             .get("aec_mode")
             .and_then(|x| x.as_u64())

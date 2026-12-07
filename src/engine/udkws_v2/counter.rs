@@ -1,5 +1,5 @@
 use super::kernels::percentile_sorted;
-use super::F1_SOS_300_900_16K;
+use super::{F1_SOS_300_900_16K, NucleiParams};
 
 #[derive(Clone)]
 pub(super) struct SosForward {
@@ -31,6 +31,63 @@ impl SosForward {
         }
         x0
     }
+}
+
+/// Raw 16 kHz samples -> the same causal 300-900 Hz, 10 ms dB envelope the live path consumes.
+pub(super) fn causal_bandpass_db_env(samples: &[f32]) -> Vec<f64> {
+    let mut sos = SosForward::new();
+    let mut acc = 0.0f32;
+    let mut n = 0usize;
+    let mut env = Vec::new();
+    for &sample in samples {
+        let y = sos.push(sample as f64) as f32;
+        acc += y * y;
+        n += 1;
+        if n == 160 {
+            let rms = (acc / 160.0).sqrt() + 1e-9;
+            env.push(20.0 * (rms as f64).log10());
+            acc = 0.0;
+            n = 0;
+        }
+    }
+    env
+}
+
+pub(super) fn smooth_window_bounds(i: usize, env_base: usize) -> (usize, usize) {
+    (i.saturating_sub(2).max(env_base), i + 2)
+}
+
+/// Replay one recording through the live counter so template nucleus counts use the same
+/// causal threshold, hold and absorb rules as recognition.
+pub(super) fn count_causal_nuclei(env: &[f64], a10: usize, p: &NucleiParams) -> Vec<usize> {
+    if env.len() < 3 {
+        return Vec::new();
+    }
+    let mut counter = LiveCounter::new(
+        p.valley_db,
+        2.0,
+        p.min_dist_frames,
+        p.thr_q,
+        p.rel_db,
+        false,
+    );
+    counter.absorb_max_frames = p.absorb_max_frames;
+    counter.start();
+    if p.hold_frames > 0 {
+        counter.hold = Some(HoldRule {
+            frames: p.hold_frames,
+            sup_db: p.sup_db,
+            max_depth: p.hold_max_depth,
+        });
+    }
+    let end = env.len();
+    for i in a10.min(end)..=end.saturating_sub(3) {
+        let (a, b) = smooth_window_bounds(i, 0);
+        let x = env[a..=b].iter().sum::<f64>() / (b - a + 1) as f64;
+        counter.feed(i, x);
+    }
+    counter.close();
+    counter.emitted.iter().map(|n| n.frame).collect()
 }
 
 pub(super) struct RollingQuantile {

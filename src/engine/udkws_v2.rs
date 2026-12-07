@@ -5,7 +5,7 @@
 //! beside it, split by direction:
 //!
 //! - `templates.rs` -- recordings -> acoustic template (offline batch, write side)
-//! - `identity.rs`  -- template vs rows -> score (read side)
+//! - `identity.rs`  -- template vs rows -> score (read side), including the multi-nucleus prefix alignment
 //! - `proto_io.rs`  -- `embed_proto_v2.json` ({cmd:{}}), which only records *which* commands have a template
 //! - `nuclei_cache.rs` (parent module) -- persists the templates so startup skips re-encoding
 
@@ -32,7 +32,7 @@ mod types;
 use align::St8Accum;
 use front::FrontEnd;
 use identity::Accepted;
-use kernels::{act_gate_step, round_half_even};
+use kernels::round_half_even;
 use live::LiveNuclei;
 /// Template marker I/O (re-exported: `main`/`ui` call the generation entry points, `nuclei_cache` and
 /// `proto_meta` the atomic writer).
@@ -66,6 +66,21 @@ pub struct EngineParams {
     pub act_gate_up_alpha: f64, // Grey-band upward-chase EMA per frame (default 0.001; 0 = disabled,
     pub act_gate_up_guard_db: f64, // Speech guard band: frames at or above gate + this never raise the gate (default 12 dB;
     pub act_gate_fixed: bool,
+    /// Let a single-syllable hit wait briefly before a longer command can claim the same nucleus.
+    pub single_wait: bool,
+    /// Emit a multi-syllable command as soon as only one candidate remains.
+    pub early_emit: bool,
+    /// Experimental multi-syllable lane: align the 80 ms row stream against recorded row sequences.
+    pub row_dtw: bool,
+}
+
+/// On unless the variable is explicitly turned off. Used for lanes that are the default now but
+/// keep an escape hatch for A/B runs.
+fn env_flag_default_on(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| !matches!(v.trim(), "0" | "false" | "off"))
+        .unwrap_or(true)
 }
 
 fn min_conf_default() -> f64 {
@@ -99,6 +114,9 @@ impl Default for EngineParams {
             act_gate_up_alpha: 0.001,
             act_gate_up_guard_db: 12.0,
             act_gate_fixed: true,
+            single_wait: false,
+            early_emit: false,
+            row_dtw: env_flag_default_on("VIQ_ROW_DTW"),
         }
     }
 }
@@ -169,8 +187,8 @@ pub(crate) fn ident_win_fingerprint() -> u32 {
     }
 }
 
-/// "Optimise recognition" switch (env `VIQ_V2_FRAME_MEAN_NORM`, bridged from settings.frame_mean_norm).
-/// Called on every hot path, so it caches in a OnceLock and reads once per process (**changing it requires restarting Yuke**).
+/// Frame-level mean normalization (env `VIQ_V2_FRAME_MEAN_NORM`; always on for the app, kept as a knob for experiments).
+/// Called on every hot path, so it caches in a OnceLock and reads once per process.
 pub(crate) fn frame_mean_norm() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
     *F.get_or_init(|| {
@@ -481,7 +499,7 @@ pub fn debug_log_on() -> bool {
             .unwrap_or(false)
 }
 
-/// Start-up parameter override: the four settings-page values are passed explicitly into the engine instead of relying on process env.
+/// Start-up parameter override: the settings-page values are passed explicitly into the engine instead of relying on process env.
 /// `None` = keep the env / built-in default (internal construction paths).
 #[derive(Clone, Copy, Default, Debug)]
 pub struct EngineOverrides {
@@ -489,6 +507,8 @@ pub struct EngineOverrides {
     pub min_conf: Option<f64>,
     pub act_db: Option<f64>,
     pub auto_gate: Option<bool>,
+    pub single_wait: Option<bool>,
+    pub early_emit: Option<bool>,
 }
 
 impl EngineOverrides {
@@ -502,6 +522,12 @@ impl EngineOverrides {
         }
         if let Some(v) = self.act_db {
             p.act_db = v.clamp(-75.0, -15.0);
+        }
+        if let Some(v) = self.single_wait {
+            p.single_wait = v;
+        }
+        if let Some(v) = self.early_emit {
+            p.early_emit = v;
         }
     }
 }
@@ -529,6 +555,15 @@ impl Engine {
         let cmds = construct::select_commands(&marker, cmd_names)?;
         let mut p = EngineParams::default();
         ov.apply_to(&mut p);
+        let auto_gate_on = ov.auto_gate.unwrap_or_else(|| {
+            std::env::var("VIQ_ACT_GATE_AUTO")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+        });
+        if auto_gate_on {
+            // Auto mode starts at its conservative floor; the first tick adjusts from there.
+            p.act_db = crate::auto_gate::START_GATE;
+        }
         let nuc = construct::build_nuclei_state(&mut enc, model_dir, &cmds, &p)?;
         eprintln!(
             "[engine] engine enabled: encoder={} out_dim={} K={} min_conf={} refr={}s gate>={} commands {:?}",
@@ -543,11 +578,6 @@ impl Engine {
             p.act_db,
             cmds
         );
-        let auto_gate_on = ov.auto_gate.unwrap_or_else(|| {
-            std::env::var("VIQ_ACT_GATE_AUTO")
-                .map(|v| v == "1")
-                .unwrap_or(false)
-        });
         Ok(Engine {
             enc,
             p,
@@ -576,8 +606,22 @@ impl Engine {
             if let Some(v) = ov.refr_s {
                 nuc.p.refr_pf = refr_pf_from_secs(v);
             }
+            if let Some(v) = ov.single_wait {
+                nuc.p.single_wait = v;
+            }
+            if let Some(v) = ov.early_emit {
+                nuc.p.early_emit = v;
+            }
         }
         if let Some(b) = ov.auto_gate {
+            if b && !self.auto_gate_on {
+                // Toggling auto on mirrors a fresh start: conservative floor, and the next tick may jump.
+                self.p.act_db = crate::auto_gate::START_GATE;
+                if let Some(nuc) = self.nuc.as_mut() {
+                    nuc.p.act_db = crate::auto_gate::START_GATE;
+                }
+                self.auto_adjusted = false;
+            }
             self.auto_gate_on = b;
         }
     }
@@ -717,20 +761,19 @@ impl Engine {
         for &s in samples {
             let y = live.sos.push(s as f64) as f32;
             live.acc += y * y;
+            live.acc_raw += s * s;
             live.acc_n += 1;
             if live.acc_n != 160 {
                 continue;
             }
             let rms = (live.acc / 160.0f32).sqrt() + 1e-9;
             let db = 20.0 * (rms as f64).log10();
+            let raw_rms = (live.acc_raw / 160.0f32).sqrt() + 1e-9;
+            let raw_db = 20.0 * (raw_rms as f64).log10();
             live.env.push(db);
-            let f = live.env_base + live.env.len() - 1;
-            let gate = act_gate_step(&mut live.noise_floor, db, &self.p);
-            let active = db > gate;
-            if active {
-                live.last_act_frame = f;
-            }
+            live.raw_env.push(raw_db);
             live.acc = 0.0;
+            live.acc_raw = 0.0;
             live.acc_n = 0;
             // Ring trimming: only the part the counter has consumed is trimmed
             // (keeping 4 frames of smoothing lookback), capped at ~32 s.
@@ -744,6 +787,7 @@ impl Engine {
                 let drop = drop.min(consumed.saturating_sub(live.env_base + 4));
                 if drop > 0 {
                     live.env.drain(..drop);
+                    live.raw_env.drain(..drop);
                     live.env_base += drop;
                 }
             }
@@ -757,13 +801,15 @@ impl Engine {
         }
         self.auto_next_frame = end + crate::auto_gate::CHUNK;
         let aggressive = !self.auto_adjusted;
-        let tail_len = live.env.len().min(crate::auto_gate::LOOKBACK_MAX);
-        let tail = &live.env[live.env.len() - tail_len..];
-        let d = crate::auto_gate::tick(tail, self.p.act_db, aggressive);
+        // Age the speech reference before the raw-envelope tail is borrowed.
+        let speech_ref = live.speech_ref(end);
+        let tail_len = live.raw_env.len().min(crate::auto_gate::LOOKBACK_MAX);
+        let tail = &live.raw_env[live.raw_env.len() - tail_len..];
+        let d = crate::auto_gate::tick(tail, self.p.act_db, aggressive, speech_ref);
         if debug_log_on() {
             eprintln!(
-                "[auto-gate] end={end} gate={:.1} -> {:?} nf={:?} reason={}",
-                self.p.act_db, d.new_gate, d.nf_est, d.reason
+                "[auto-gate] end={end} gate={:.1} -> {:?} nf={:?} speech={:?} reason={}",
+                self.p.act_db, d.new_gate, d.nf_est, speech_ref, d.reason
             );
         }
         if let Some(g) = d.new_gate {
@@ -786,7 +832,12 @@ impl Engine {
                     round_half_even((p.peak_frame as f64 * 0.01 - nuc.p.ident_back_sec - 0.04) / 0.08)
                         .max(0) as usize
                 });
-                let keep_abs = ident_need.unwrap_or(curve_need).min(curve_need);
+                let mut keep_abs = ident_need.unwrap_or(curve_need).min(curve_need);
+                if nuc.p.row_dtw {
+                    if let Some(r) = live.row_keep_row() {
+                        keep_abs = keep_abs.min(r);
+                    }
+                }
                 let drop = keep_abs.saturating_sub(nuc.st8.head_base);
                 if drop > DROP_ST8_ROWS {
                     nuc.st8.trim_head(drop);
@@ -892,6 +943,14 @@ pub struct NucleiParams {
     pub hold_max_depth: f64, // Only shallow-valley confirmed nuclei are held (a deep valley is a real boundary and emits immediately)
     /// Absolute cosine floor (same as EngineParams.min_conf; the hit criterion on the production nuclei path)
     pub min_conf: f64,
+    /// Hold a single-syllable hit for this many 10 ms frames while a longer command can claim it.
+    pub single_wait_frames: usize,
+    /// "Single-syllable commands wait briefly" runtime switch.
+    pub single_wait: bool,
+    /// "Emit a multi-syllable command as soon as only one candidate remains" runtime switch.
+    pub early_emit: bool,
+    /// Multi-syllable row-stream DTW lane (experimental; env `VIQ_ROW_DTW`).
+    pub row_dtw: bool,
     pub ident_back_sec: f64, // Identity window [τ − ident_back_sec, τ + ident_fwd_sec]
     pub ident_fwd_sec: f64,
     pub act_db: f64,
@@ -914,6 +973,9 @@ impl NucleiParams {
         np.refr_pf = refr_pf_from_secs(v.refr_s);
         np.min_conf = v.min_conf;
         np.act_db = v.act_db;
+        np.single_wait = v.single_wait;
+        np.early_emit = v.early_emit;
+        np.row_dtw = v.row_dtw;
         np
     }
 }
@@ -950,6 +1012,10 @@ impl Default for NucleiParams {
             ident_fwd_sec: ident_fwd_sec_env(),
             act_db: -40.0,
             min_conf: min_conf_default(),
+            single_wait_frames: 30,
+            single_wait: false,
+            early_emit: false,
+            row_dtw: true,
         }
     }
 }

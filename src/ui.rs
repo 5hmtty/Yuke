@@ -114,7 +114,10 @@ struct Settings {    hotkey: String,             // Key toggle hotkey (e.g. "CTR
     refr_s: f64, // Repeat guard (emission-level refractory, seconds; default 0.15; 0 = off)
     act_gate_db: f64,
     act_gate_auto: bool,
-    frame_mean_norm: bool,
+    /// Hold a single-syllable hit briefly so a longer command can claim the same nucleus.
+    single_wait: bool,
+    /// Emit a multi-syllable command as soon as only one candidate remains.
+    early_emit: bool,
     aec_mode: u8,
     /// Response speed: identity-window right lookahead (seconds). One of
     /// 0 / 0.02 / 0.04 / 0.08 / 0.13; applies after a restart.
@@ -134,6 +137,15 @@ struct Settings {    hotkey: String,             // Key toggle hotkey (e.g. "CTR
     hud_opacity: f64,
     /// Last HUD rectangle in logical points: [x, y, w, h].
     hud_rect: Option<[f64; 4]>,
+    // Trigger cue tones: VR users cannot see the HUD, so a short tone confirms a trigger.
+    cue_enabled: bool,
+    cue_volume: f64,
+    cue_preset: String,
+    /// Tone ids for a toggle switching on / off; empty means "follow `cue_preset`".
+    cue_on: String,
+    cue_off: String,
+    /// Commands switched off in the cue table (everything else speaks).
+    cue_muted: Vec<String>,
 }
 
 impl Default for Settings {
@@ -150,7 +162,8 @@ impl Default for Settings {
             refr_s: 0.15,
             act_gate_db: -50.0,
             act_gate_auto: true,
-            frame_mean_norm: true,
+            single_wait: false,
+            early_emit: false,
             aec_mode: 0,
             ident_fwd_sec: 0.04,
             noise_model: false,
@@ -163,7 +176,43 @@ impl Default for Settings {
             hud_edit: false,
             hud_opacity: 0.72,
             hud_rect: None,
+            cue_enabled: false,
+            cue_volume: 0.5,
+            cue_preset: "chime".into(),
+            cue_on: "rising".into(),
+            cue_off: "falling".into(),
+            cue_muted: Vec::new(),
         }
+    }
+}
+
+/// Read one key of the `feedback` object (cue tones); absent object = defaults.
+fn cue_get<'a>(raw: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    raw.get("feedback").and_then(|f| f.get(key))
+}
+
+/// Read one direction of `feedback.toggle`. An explicit empty string means "follow the global
+/// preset", so it must survive the round trip instead of collapsing into the default.
+fn cue_toggle(raw: &serde_json::Value, key: &str) -> Option<String> {
+    raw.get("feedback")
+        .and_then(|f| f.get("toggle"))
+        .and_then(|t| t.get(key))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// Localized label key for a cue tone id (unknown ids read as the default tone).
+pub(super) fn cue_preset_key(id: &str) -> &'static str {
+    use crate::feedback::Preset;
+    match Preset::from_id(id).unwrap_or_default() {
+        Preset::Chime => k::UI_CUE_CHIME,
+        Preset::Ding => k::UI_CUE_DING,
+        Preset::Blip => k::UI_CUE_BLIP,
+        Preset::Toot => k::UI_CUE_TOOT,
+        Preset::LowPulse => k::UI_CUE_LOWPULSE,
+        Preset::Double => k::UI_CUE_DOUBLE,
+        Preset::Rising => k::UI_CUE_RISING,
+        Preset::Falling => k::UI_CUE_FALLING,
     }
 }
 
@@ -234,9 +283,8 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
         act_gate_auto: g("act_gate_auto")
             .and_then(|x| x.as_bool())
             .unwrap_or(d.act_gate_auto),
-        frame_mean_norm: g("frame_mean_norm")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(true),
+        single_wait: g("single_wait").and_then(|x| x.as_bool()).unwrap_or(false),
+        early_emit: g("early_emit").and_then(|x| x.as_bool()).unwrap_or(false),
         aec_mode: g("aec_mode")
             .and_then(|x| x.as_u64())
             .map(|n| match n as u8 {
@@ -270,7 +318,7 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
             .and_then(|x| x.as_bool())
             .unwrap_or(true),
         hud_enabled: g("hud_enabled").and_then(|x| x.as_bool()).unwrap_or(false),
-        hud_edit: false,
+        hud_edit: g("hud_edit").and_then(|x| x.as_bool()).unwrap_or(false),
         hud_opacity: g("hud_opacity")
             .and_then(|x| x.as_f64())
             .unwrap_or(0.72)
@@ -282,6 +330,30 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
             let v: Vec<f64> = a.iter().filter_map(|x| x.as_f64()).collect();
             (v.len() == 4 && v[2] > 0.0 && v[3] > 0.0).then_some([v[0], v[1], v[2], v[3]])
         }),
+        cue_enabled: cue_get(raw, "enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        cue_volume: cue_get(raw, "volume")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0),
+        cue_preset: cue_get(raw, "preset")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("chime")
+            .to_string(),
+        cue_on: cue_toggle(raw, "on").unwrap_or_else(|| "rising".into()),
+        cue_off: cue_toggle(raw, "off").unwrap_or_else(|| "falling".into()),
+        cue_muted: cue_get(raw, "muted")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
         language: g("language")
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
@@ -301,12 +373,6 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
 enum Confirm {
     /// Regenerate every pronunciation template (heavy but non-destructive: old templates remain until generation succeeds)
     RegenAll { cmds: usize, recs: usize },
-    /// "Optimise recognition": switching this switches the front end, so existing templates were built from a different
-    /// source and must be regenerated before it takes effect -- in both directions. Enabling and disabling both ask for
-    /// confirmation; confirm = persist + prompt for restart (the rebuild happens automatically at load); cancel = the checkbox rolls back.
-    BoostRecognition { enable: bool },
-    /// Noise-robust model: switching changes the embedding space, so every template must be rebuilt; confirmation persists the setting and the rebuild happens automatically at load after restart.
-    NoiseModel { enable: bool },
 }
 
 /// Double-click delete arming state: the first click arms it (the button turns red with "confirm delete"), the second executes;
@@ -568,6 +634,22 @@ pub(super) struct LogRow {
     pub kind: LogKind,
 }
 
+/// HUD lifecycle. Starting the overlay blocks until its window exists (up to three seconds), so it
+/// runs on a worker thread: blocking the UI thread there freezes the first frame at launch and the
+/// settings page on every toggle. `req` invalidates results whose request was superseded by a
+/// toggle-off, so a late handle is dropped instead of resurrecting a disabled overlay.
+#[allow(dead_code)]
+enum HudSlot {
+    Off,
+    Starting {
+        rx: std::sync::mpsc::Receiver<Result<crate::hud::HudHandle, String>>,
+        req: u64,
+    },
+    /// The handle is held for its `Drop` (posts WM_CLOSE and joins the overlay thread), not read.
+    On(crate::hud::HudHandle),
+    Failed(String),
+}
+
 pub struct ViqApp {
     tab: Tab,
     model_dir: String,
@@ -699,9 +781,19 @@ pub struct ViqApp {
     update_check_inflight: bool, // A manual update check is in flight (button greyed out against double clicks)
     auto_update_launched: bool, // The startup automatic check has been triggered (once per process)
     auto_update_at: Option<std::time::Instant>, // Fires the startup automatic check after a few seconds
-    /// HUD window thread (None = disabled or failed to start).
+    /// Overlay lifecycle: off, starting on a worker thread, running, or failed this session.
     #[cfg_attr(test, allow(dead_code))]
-    hud: Option<crate::hud::HudHandle>,
+    hud: HudSlot,
+    /// Monotonic request id for `hud`; see `HudSlot`.
+    hud_gen: u64,
+    /// Cue-tone player used by the settings window for previews; triggers use the processor's own.
+    cue: crate::feedback::CuePlayer,
+    /// Cue-tone window open state (not persisted).
+    cue_open: bool,
+    /// Trigger-command table unfolded inside the cue window (not persisted).
+    cue_table_open: bool,
+    /// Last volume-slider preview, throttled so dragging does not machine-gun the tone.
+    cue_preview_at: Option<std::time::Instant>,
 }
 
 impl ViqApp {
@@ -848,7 +940,12 @@ impl ViqApp {
             update_check_inflight: false,
             auto_update_launched: false,
             auto_update_at: None,
-            hud: None,
+            hud: HudSlot::Off,
+            hud_gen: 0,
+            cue: crate::feedback::CuePlayer::default(),
+            cue_open: false,
+            cue_table_open: false,
+            cue_preview_at: None,
         };
         app.log_file = {
             let logs = crate::user_data_dir().join("logs");
@@ -1089,7 +1186,12 @@ impl ViqApp {
             min_conf: Some(self.settings.v2_min_conf),
             act_db: Some(self.settings.act_gate_db),
             auto_gate: Some(self.settings.act_gate_auto),
+            single_wait: Some(self.settings.single_wait),
+            early_emit: Some(self.settings.early_emit),
         };
+        // Snapshot before the thread starts: the new processor starts with the saved cue settings,
+        // so a trigger that lands before the first settings push still speaks.
+        let cue = self.cue_config();
         let spawned = std::thread::Builder::new()
             .name("engine-load".into())
             .spawn(move || {
@@ -1100,7 +1202,7 @@ impl ViqApp {
                         cfg
                     })
                     .and_then(|cfg| {
-                        live::prepare_processor_with_overrides(&model_dir, cfg, flag, ov)
+                        live::prepare_processor_with_overrides(&model_dir, cfg, flag, ov, cue)
                     })
                     .map(|proc| {
                         let fp = engine_input_fingerprint_of(&model_dir, &mute_cmd);
@@ -1294,9 +1396,7 @@ impl ViqApp {
     /// background thread and replace only its entry in embed_proto_v2.json; then reload the engine automatically.
     /// The front-end switch changed but this process has not restarted yet (settings disagree with the value locked in-process). Pure predicate.
     fn template_params_pending_restart(&self) -> bool {
-        self.settings.frame_mean_norm != crate::engine::udkws_v2::frame_mean_norm()
-            || (self.settings.ident_fwd_sec - crate::engine::udkws_v2::ident_fwd_sec_env()).abs()
-                > 1e-9
+        (self.settings.ident_fwd_sec - crate::engine::udkws_v2::ident_fwd_sec_env()).abs() > 1e-9
             || self.settings.noise_model != crate::engine::udkws_v2::noise_encoder_on()
     }
 
@@ -1927,9 +2027,10 @@ impl ViqApp {
                 self.rec_start_len = mic.len();
                 self.rec_start_at = Some(std::time::Instant::now());
                 self.rec_mic = Some(mic);
-                self.status = crate::tfmt!(k::MSG_RECORDING_IN_PROGRESS, cmd);
+                self.status = t(k::MSG_RECORDING_IN_PROGRESS);
                 self.log(&crate::tfmt!(
-                    "recording an extra take for {cmd} (capture running: {})",
+                    "recording an extra take for {} (capture running: {})",
+                    cmd,
                     self.ctx.is_some()
                 ));
             }
@@ -2185,6 +2286,43 @@ impl ViqApp {
         }
     }
 
+    /// Cue settings as the player expects them. Unknown ids fall back to the default tone; a toggle
+    /// row stored as an empty string means "follow the global tone".
+    fn cue_config(&self) -> crate::feedback::CueConfig {
+        use crate::feedback::Preset;
+        let s = &self.settings;
+        let toggle = |raw: &str| {
+            if raw.is_empty() {
+                None
+            } else {
+                Some(Preset::from_id(raw).unwrap_or_default())
+            }
+        };
+        crate::feedback::CueConfig {
+            enabled: s.cue_enabled,
+            volume: s.cue_volume as f32,
+            preset: Preset::from_id(&s.cue_preset).unwrap_or_default(),
+            toggle_on: toggle(&s.cue_on),
+            toggle_off: toggle(&s.cue_off),
+            muted: s.cue_muted.clone(),
+        }
+    }
+
+    /// Push cue settings into the processors. Called when the cue window changes something, not per
+    /// frame: the running capture already got its copy at construction.
+    fn push_cue(&mut self) {
+        let cfg = self.cue_config();
+        if self.cue.config() != &cfg {
+            self.cue.set_config(cfg.clone());
+        }
+        if let Some(c) = self.ctx.as_ref() {
+            let mut p = c.proc.lock().unwrap_or_else(|e| e.into_inner());
+            if p.cue.config() != &cfg {
+                p.cue.set_config(cfg);
+            }
+        }
+    }
+
     #[cfg_attr(test, allow(dead_code))]
     fn hud_rect(&self) -> Option<crate::hud::HudRect> {
         self.settings.hud_rect.map(|r| crate::hud::HudRect {
@@ -2195,7 +2333,8 @@ impl ViqApp {
         })
     }
 
-    /// Start/stop the HUD thread and push live settings into a running one.
+    /// Start/stop the HUD thread and push live settings into a running one. Starting is
+    /// asynchronous: this only records the intent and hands the work to `start_hud`.
     fn sync_hud(&mut self) {
         // Unit tests construct many ViqApp instances; do not create real overlay
         // windows (or message loops) in that environment.
@@ -2206,31 +2345,98 @@ impl ViqApp {
         #[cfg(not(test))]
         {
             if self.settings.hud_enabled {
-                if self.hud.is_none() {
-                    let cfg = crate::hud::HudConfig {
-                        opacity: self.settings.hud_opacity as f32,
-                        rect: self.hud_rect(),
-                    };
-                    match crate::hud::start(cfg) {
-                        Ok(h) => self.hud = Some(h),
-                        Err(e) => {
-                            self.settings.hud_enabled = false;
-                            self.settings.hud_edit = false;
-                            self.status = format!("HUD failed to start: {e:#}");
-                            eprintln!("[hud] start failed: {e:#}");
-                        }
+                match &self.hud {
+                    HudSlot::Off | HudSlot::Failed(_) => self.start_hud(),
+                    HudSlot::Starting { .. } => {}
+                    HudSlot::On(_) => {
+                        crate::hud::set_opacity(self.settings.hud_opacity as f32);
+                        crate::hud::set_edit_mode(self.settings.hud_edit);
                     }
-                } else {
-                    crate::hud::set_opacity(self.settings.hud_opacity as f32);
-                    crate::hud::set_edit_mode(self.settings.hud_edit);
                 }
             } else {
-                // Dropping the handle posts WM_CLOSE and joins the HUD thread.
                 if self.settings.hud_edit {
                     self.remember_hud_rect();
                 }
-                self.hud = None;
                 self.settings.hud_edit = false;
+                self.stop_hud();
+            }
+        }
+    }
+
+    /// Hand one start request to a worker thread. `hud::start` waits for the overlay window and
+    /// bails while the static enabled flag is still set, so the worker first lets a superseded
+    /// start finish tearing down instead of reporting a spurious "already running".
+    #[cfg_attr(test, allow(dead_code))]
+    fn start_hud(&mut self) {
+        self.hud_gen += 1;
+        let req = self.hud_gen;
+        let cfg = crate::hud::HudConfig {
+            opacity: self.settings.hud_opacity as f32,
+            rect: self.hud_rect(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("yuke-hud-start".into())
+            .spawn(move || {
+                for _ in 0..40 {
+                    if !crate::hud::is_enabled() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let _ = tx.send(crate::hud::start(cfg).map_err(|e| format!("{e:#}")));
+            });
+        match spawned {
+            Ok(_) => self.hud = HudSlot::Starting { rx, req },
+            Err(e) => {
+                let msg = format!("failed to spawn the HUD thread: {e}");
+                self.log(&msg);
+                self.status = format!("HUD failed to start: {msg}");
+                self.hud = HudSlot::Failed(msg);
+            }
+        }
+    }
+
+    /// Drop the overlay (a running handle posts WM_CLOSE and joins on drop) and invalidate any
+    /// in-flight start, whose handle is then discarded when it arrives.
+    #[cfg_attr(test, allow(dead_code))]
+    fn stop_hud(&mut self) {
+        self.hud_gen += 1;
+        self.hud = HudSlot::Off;
+    }
+
+    /// Adopt a finished start request. Called once per frame, so the UI never waits on the overlay
+    /// thread; a failure keeps the persisted intent and surfaces as `Failed` instead of silently
+    /// unchecking the setting.
+    fn poll_hud(&mut self) {
+        let (req, res) = match &self.hud {
+            HudSlot::Starting { rx, req } => (*req, rx.try_recv()),
+            _ => return,
+        };
+        match res {
+            Ok(Ok(handle)) => {
+                if req == self.hud_gen && self.settings.hud_enabled {
+                    self.hud = HudSlot::On(handle);
+                    crate::hud::set_opacity(self.settings.hud_opacity as f32);
+                    crate::hud::set_edit_mode(self.settings.hud_edit);
+                } else {
+                    self.hud = HudSlot::Off;
+                }
+            }
+            Ok(Err(e)) => {
+                if req == self.hud_gen {
+                    self.log(&format!("HUD failed to start: {e}"));
+                    self.status = format!("HUD failed to start: {e}");
+                    self.hud = HudSlot::Failed(e);
+                } else {
+                    self.hud = HudSlot::Off;
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if req == self.hud_gen {
+                    self.hud = HudSlot::Failed("the HUD thread exited before reporting".into());
+                }
             }
         }
     }
@@ -2265,13 +2471,14 @@ impl ViqApp {
         o.insert("act_gate_db".into(), serde_json::json!(s.act_gate_db));
         o.insert("refr_s".into(), serde_json::json!(s.refr_s));
         o.insert("act_gate_auto".into(), serde_json::json!(s.act_gate_auto));
-        o.insert(
-            "frame_mean_norm".into(),
-            serde_json::json!(s.frame_mean_norm),
-        );
+        // Retired: frame-level mean normalization is always on now.
+        o.remove("frame_mean_norm");
+        o.insert("single_wait".into(), serde_json::json!(s.single_wait));
+        o.insert("early_emit".into(), serde_json::json!(s.early_emit));
         o.insert("aec_mode".into(), serde_json::json!(s.aec_mode));
         o.insert("vad_gate".into(), serde_json::json!(s.vad_gate));
         o.insert("sv_gate".into(), serde_json::json!(s.sv_gate));
+        o.insert("noise_model".into(), serde_json::json!(s.noise_model));
         o.insert("ident_fwd_sec".into(), serde_json::json!(s.ident_fwd_sec));
         o.insert("ident_fwd_discrete".into(), serde_json::json!(true));
         o.insert("hotkey_mode".into(), serde_json::json!(s.hotkey_mode));
@@ -2281,7 +2488,30 @@ impl ViqApp {
         );
         o.insert("language".into(), serde_json::json!(s.language));
         o.insert("hud_enabled".into(), serde_json::json!(s.hud_enabled));
+        o.insert("hud_edit".into(), serde_json::json!(s.hud_edit));
         o.insert("hud_opacity".into(), serde_json::json!(s.hud_opacity));
+        // Prune muted ids that no longer exist so a deleted command cannot keep a stale entry.
+        let known: std::collections::HashSet<&str> = self
+            .cfg
+            .get("commands")
+            .and_then(|v| v.as_object())
+            .map(|o| o.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let muted: Vec<&String> = s
+            .cue_muted
+            .iter()
+            .filter(|m| known.contains(m.as_str()))
+            .collect();
+        o.insert(
+            "feedback".into(),
+            serde_json::json!({
+                "enabled": s.cue_enabled,
+                "volume": s.cue_volume,
+                "preset": s.cue_preset,
+                "toggle": { "on": s.cue_on, "off": s.cue_off },
+                "muted": muted,
+            }),
+        );
         o.insert(
             "hud_rect".into(),
             match s.hud_rect {
@@ -2451,9 +2681,10 @@ impl eframe::App for ViqApp {
         if let Some((r, count, last)) = self.pending_rec.take() {
             r.save(count, &last);
         }
+        // Keep the edit-mode choice across restarts (the checkbox reflects it), but persist the
+        // rectangle the user left behind first so the overlay reopens where it was.
         if self.settings.hud_edit {
             self.remember_hud_rect();
-            self.settings.hud_edit = false;
             self.persist_settings();
         }
         self.persist_window_geometry();
@@ -2461,6 +2692,7 @@ impl eframe::App for ViqApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.window_frame_housekeeping(ctx);
+        self.poll_hud();
         if crate::single_instance::poll_show_request() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)); // Restore a minimised window first
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -2518,6 +2750,7 @@ impl eframe::App for ViqApp {
         self.draw_edit_popup(ctx);
         self.draw_macro_editor(ctx);
         self.draw_mutex_editor(ctx);
+        self.draw_cue_window(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             self.tab_bar(ui);
@@ -3587,6 +3820,18 @@ mod tests {
         });
         app.settings.record_enabled = false;
         app.settings.auto_start_recognize = true;
+        app.settings.noise_model = true;
+        app.settings.hud_enabled = true;
+        app.settings.hud_edit = true;
+        app.settings.cue_enabled = true;
+        app.settings.cue_volume = 0.7;
+        app.settings.cue_preset = "ding".into();
+        app.settings.cue_on = String::new(); // empty = follow the global preset
+        // One live command and one stale id: persistence must prune the stale one.
+        app.cfg["commands"] = serde_json::json!({
+            "probe": {"enabled": true, "key": "K", "mode": "tap"}
+        });
+        app.settings.cue_muted = vec!["probe".to_string(), "deleted".to_string()];
         app.settings.voice_toggle_cmd = "__probe_cmd__".into(); // The voice toggle is written back by persist
         app.persist_settings();
         let disk: serde_json::Value = serde_json::from_str(
@@ -3614,6 +3859,35 @@ mod tests {
         assert_eq!(disk["record_enabled"].as_bool(), Some(false));
         assert_eq!(disk["auto_start_recognize"].as_bool(), Some(true));
         assert_eq!(
+            disk["noise_model"].as_bool(),
+            Some(true),
+            "the noise-robust model toggle must be persisted"
+        );
+        assert_eq!(
+            disk["hud_enabled"].as_bool(),
+            Some(true),
+            "the HUD toggle must be persisted"
+        );
+        assert_eq!(
+            disk["hud_edit"].as_bool(),
+            Some(true),
+            "the HUD edit-mode switch must be persisted"
+        );
+        assert_eq!(disk["feedback"]["enabled"].as_bool(), Some(true));
+        assert_eq!(disk["feedback"]["volume"].as_f64(), Some(0.7));
+        assert_eq!(disk["feedback"]["preset"].as_str(), Some("ding"));
+        assert_eq!(
+            disk["feedback"]["toggle"]["on"].as_str(),
+            Some(""),
+            "an empty toggle row must survive as \"follow the global tone\""
+        );
+        assert_eq!(disk["feedback"]["toggle"]["off"].as_str(), Some("falling"));
+        assert_eq!(
+            disk["feedback"]["muted"],
+            serde_json::json!(["probe"]),
+            "muted ids are pruned to commands that still exist"
+        );
+        assert_eq!(
             disk["voice_toggle_cmd"].as_str(),
             Some("__probe_cmd__"),
             "the voice-global toggle command id is persisted"
@@ -3629,6 +3903,24 @@ mod tests {
         assert_eq!(reloaded.record_enabled, false);
         assert_eq!(reloaded.auto_start_recognize, true);
         assert_eq!(reloaded.device, "");
+        assert!(
+            reloaded.noise_model,
+            "the noise-robust model toggle must survive a restart"
+        );
+        assert!(
+            reloaded.hud_enabled,
+            "the HUD toggle must survive a restart"
+        );
+        assert!(
+            reloaded.hud_edit,
+            "the HUD edit-mode switch must survive a restart"
+        );
+        assert!(reloaded.cue_enabled);
+        assert!((reloaded.cue_volume - 0.7).abs() < 1e-9);
+        assert_eq!(reloaded.cue_preset, "ding");
+        assert_eq!(reloaded.cue_on, "");
+        assert_eq!(reloaded.cue_off, "falling");
+        assert_eq!(reloaded.cue_muted, vec!["probe".to_string()]);
         assert_eq!(
             reloaded.voice_toggle_cmd, "__probe_cmd__",
             "the voice-global toggle is restored after a restart"
@@ -3638,56 +3930,29 @@ mod tests {
         let _ = std::fs::remove_dir_all("PROBE_TEST_DIR_SETTINGS");
     }
 
-    /// The "optimise recognition" confirmation dialog: enabling and disabling take the same path -- persist + prompt for a restart,
-    /// neither regenerating templates on the spot (this process's front end is locked by a OnceLock, so recomputing would use the old one;
-    /// both directions invalidate the templates, and the rebuild happens automatically at load).
+    /// A failed overlay start must keep the persisted intent: the old code cleared `hud_enabled`, so
+    /// the next settings write turned a transient start failure into a permanently unchecked box.
     #[test]
-    fn boost_confirm_persists_both_directions_without_regenerating() {
-        std::fs::create_dir_all("PROBE_TEST_DIR_BOOST").unwrap();
-        let mut app = ViqApp::new("PROBE_TEST_DIR_BOOST");
+    fn hud_start_failure_keeps_the_user_intent() {
+        let mut app = ViqApp::new("PROBE_TEST_DIR_HUD_FAIL");
         app.stop_hotkey_thread();
         app.hotkey_manager = None;
-
-        // on -> off
-        app.settings.frame_mean_norm = true;
-        app.exec_confirm(Confirm::BoostRecognition { enable: false });
+        app.settings.hud_enabled = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.hud_gen += 1;
+        let req = app.hud_gen;
+        app.hud = HudSlot::Starting { rx, req };
+        tx.send(Err("boom".to_string())).unwrap();
+        app.poll_hud();
         assert!(
-            !app.settings.frame_mean_norm,
-            "the off direction must persist"
-        );
-        assert!(
-            app.proto_job.is_none(),
-            "the off direction must not regenerate in place"
-        );
-        assert_eq!(
-            app.status,
-            t(k::MSG_BOOST_SWITCH_SAVED),
-            "both directions show the same message"
-        );
-        assert_eq!(
-            load_settings().0.frame_mean_norm,
-            false,
-            "off must be persisted"
-        );
-
-        // off -> on: likewise no regeneration
-        app.exec_confirm(Confirm::BoostRecognition { enable: true });
-        assert!(
-            app.settings.frame_mean_norm,
-            "the on direction must persist"
+            matches!(app.hud, HudSlot::Failed(_)),
+            "the failure must be surfaced, not swallowed"
         );
         assert!(
-            app.proto_job.is_none(),
-            "the on direction must likewise not regenerate in place"
+            app.settings.hud_enabled,
+            "a transient start failure must not clear the user's choice"
         );
-        assert_eq!(
-            load_settings().0.frame_mean_norm,
-            true,
-            "on must be persisted"
-        );
-
-        let _ = std::fs::remove_file(crate::config_path("settings.json"));
-        let _ = std::fs::remove_dir_all("PROBE_TEST_DIR_BOOST");
+        let _ = std::fs::remove_dir_all("PROBE_TEST_DIR_HUD_FAIL");
     }
 
     /// Guard: while template parameters have changed and no restart has happened, both template-generation entry points must block and prompt for a restart.
@@ -3697,7 +3962,7 @@ mod tests {
         let mut app = ViqApp::new("PROBE_TEST_DIR_FEGUARD");
         app.stop_hotkey_thread();
         app.hotkey_manager = None;
-        app.settings.frame_mean_norm = !crate::engine::udkws_v2::frame_mean_norm();
+        app.settings.noise_model = !crate::engine::udkws_v2::noise_encoder_on();
         assert!(
             app.template_params_pending_restart(),
             "this must count as a pending-restart state"

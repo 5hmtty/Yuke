@@ -12,6 +12,12 @@ use super::live::trim_act_head;
 use super::{Encoder256, EngineParams, MEL_BINS, v2_amp_frame};
 use ndarray::Array2;
 
+/// A run must stay above the gate for 100 ms before it counts as activity.
+const ACT_MIN_FRAMES: usize = 10;
+/// Hang-over after a qualifying run: a lone 100 ms run stays at 14 frames, below the 160 ms
+/// half-window required by `window_gate`, so one short event cannot open a plateau by itself.
+const ACT_HANG_FRAMES: usize = 4;
+
 /// Sample -> activity/mel -> encoder pipeline.
 ///
 /// The nuclei state is passed in as a sink instead of being owned here: rows are the encoder's output,
@@ -27,6 +33,8 @@ pub(super) struct FrontEnd {
     /// Absolute frame number of `act_frames[0]` (re-based after head trimming on the live path)
     pub(super) act_base: usize,
     pub(super) act_noise_floor: Option<f64>,
+    act_run: usize,
+    act_hang: usize,
     // -- mel frame stream (encoder input) --
     /// Unconsumed mel frames (80-dim); origin = `mel_base`
     pub(super) mel: Vec<Vec<f32>>,
@@ -47,6 +55,8 @@ impl FrontEnd {
             act_frames: Vec::new(),
             act_base: 0,
             act_noise_floor: None,
+            act_run: 0,
+            act_hang: 0,
             mel: Vec::new(),
             mel_base: 0,
             mel_fed: 0,
@@ -77,9 +87,34 @@ impl FrontEnd {
             let rms = (seg.iter().map(|s| s * s).sum::<f32>() / 160.0).sqrt() + 1e-9;
             let db = 20.0 * (rms as f64).log10();
             let gate = act_gate_step(&mut self.act_noise_floor, db, p);
-            self.act_frames.push(db > gate);
+            self.push_act(db > gate);
             self.act_fed += 1;
         }
+    }
+
+    fn push_act(&mut self, above: bool) {
+        if above {
+            self.act_run += 1;
+            if self.act_run == ACT_MIN_FRAMES {
+                // Mark the whole qualifying run, not just its last frame, so the burst walk-back
+                // and window gate see the real onset.
+                let start = self.act_frames.len() + 1 - ACT_MIN_FRAMES;
+                for v in &mut self.act_frames[start..] {
+                    *v = true;
+                }
+                self.act_hang = ACT_HANG_FRAMES;
+            }
+        } else {
+            self.act_run = 0;
+        }
+        let qualified = above && self.act_run >= ACT_MIN_FRAMES;
+        let active = qualified || self.act_hang > 0;
+        // A short spike during hang-over consumes it instead of stretching it indefinitely;
+        // the qualifying frame itself does not consume the fresh hang-over.
+        if self.act_hang > 0 && self.act_run < ACT_MIN_FRAMES {
+            self.act_hang -= 1;
+        }
+        self.act_frames.push(active);
     }
 
     fn feed_mel_frames(&mut self) {
@@ -176,5 +211,62 @@ fn run_chunk_store(
     {
         let end = chunk_start + (proc_len.max(0) as usize);
         st8.feed_chunk(chunk_start / 8, rows, end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count_active(f: &FrontEnd) -> usize {
+        f.act_frames.iter().filter(|&&x| x).count()
+    }
+
+    #[test]
+    fn a_nine_frame_run_never_counts() {
+        let mut f = FrontEnd::new();
+        for _ in 0..9 {
+            f.push_act(true);
+        }
+        assert_eq!(count_active(&f), 0, "a 90 ms run must stay inactive");
+    }
+
+    #[test]
+    fn a_ten_frame_run_counts_and_hangs_over() {
+        let mut f = FrontEnd::new();
+        for _ in 0..ACT_MIN_FRAMES {
+            f.push_act(true);
+        }
+        assert_eq!(
+            count_active(&f),
+            ACT_MIN_FRAMES,
+            "the whole qualifying run must be marked"
+        );
+        for _ in 0..ACT_HANG_FRAMES {
+            f.push_act(false);
+        }
+        assert_eq!(
+            count_active(&f),
+            ACT_MIN_FRAMES + ACT_HANG_FRAMES,
+            "hang-over frames count as active"
+        );
+        f.push_act(false);
+        assert!(!*f.act_frames.last().unwrap(), "hang-over must end");
+    }
+
+    #[test]
+    fn a_short_gap_is_bridged_by_hangover() {
+        let mut f = FrontEnd::new();
+        for _ in 0..ACT_MIN_FRAMES {
+            f.push_act(true);
+        }
+        for _ in 0..2 {
+            f.push_act(false);
+        }
+        for _ in 0..ACT_MIN_FRAMES {
+            f.push_act(true);
+        }
+        // The second run re-marks its own 10 frames; the two gap frames stay active via hang-over.
+        assert_eq!(count_active(&f), ACT_MIN_FRAMES + 2 + ACT_MIN_FRAMES);
     }
 }

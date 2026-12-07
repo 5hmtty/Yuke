@@ -103,6 +103,13 @@ impl ViqApp {
                 String::new()
             };
             let cmd = self.cmd_display(cmd);
+            // The gate stores the macro's action count as "6 actions"; show it in the UI language.
+            let key_disp = if *act == "macro" {
+                let n = key.split_whitespace().next().unwrap_or("");
+                crate::lang::tf(k::MSG_LOG_MACRO_ACTIONS, &[("{n}", n)])
+            } else {
+                key.clone()
+            };
             // A macro trigger is a single line (the gate side emits key_events action="macro" with key="N actions", not one per action);
             // upx = a release caused by a mutex, shown as a separate grey footnote rather than as a trigger
             let (line, kind) = if *act == "upx" {
@@ -117,7 +124,7 @@ impl ViqApp {
                         &[
                             ("{ts}", &ts.to_string()),
                             ("{cmd}", &cmd),
-                            ("{key}", key),
+                            ("{key}", &key_disp),
                             ("{count}", &count.to_string()),
                             ("{sec}", &format!("{sec:.1}")),
                             ("{conf}", &conf),

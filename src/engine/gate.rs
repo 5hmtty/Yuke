@@ -484,6 +484,8 @@ pub struct LiveProcessor {
 
     // key state
     pub emit_keys: bool, // false = replay mode (record only, no real key presses)
+    /// Trigger cue tones (settings page: Feedback); configured from the UI, played at emission.
+    pub cue: crate::feedback::CuePlayer,
     pub enabled: std::sync::Arc<std::sync::atomic::AtomicBool>, // Global switch (shared by the settings page and the hotkey)
     pub key_events: Vec<(i64, &'static str, String, String, f64)>,
     veto: VetoGate,
@@ -643,6 +645,7 @@ impl LiveProcessor {
             enabled_flag,
             model_dir,
             crate::udkws_v2::EngineOverrides::default(),
+            crate::feedback::CueConfig::default(),
         )
     }
 
@@ -652,6 +655,7 @@ impl LiveProcessor {
         enabled_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
         model_dir: Option<&str>,
         ov: crate::udkws_v2::EngineOverrides,
+        cue: crate::feedback::CueConfig,
     ) -> Self {
         let gate = cfg.gate.clone();
         let plans = crate::engine::plan::build(&cfg);
@@ -712,6 +716,12 @@ impl LiveProcessor {
             clock: BlockClock::new(chunk_frames, hop_frames),
             meter: InputMeter::new(gate.speech_energy_threshold),
             emit_keys: true,
+            cue: {
+                // Start with the saved cue settings so the very first trigger can already speak.
+                let mut player = crate::feedback::CuePlayer::default();
+                player.set_config(cue);
+                player
+            },
             enabled: enabled_flag,
             key_events: Vec::new(),
             veto: VetoGate::from_env(),
@@ -1047,6 +1057,8 @@ impl LiveProcessor {
                     .push((frame, "down", key.clone(), e.cmd.clone(), e.score));
                 self.hold_cmd = Some(e.cmd.clone());
                 self.hold_key = Some(key.clone());
+                self.cue
+                    .play(crate::feedback::CueKind::Default, &e.cmd);
                 self.keypress_count += 1;
                 self.last_command = e.cmd.clone();
                 self.last_key = key.clone();
@@ -1241,6 +1253,8 @@ impl LiveProcessor {
                         tg.cmd,
                         actions.len()
                     ));
+                    self.cue
+                        .play(crate::feedback::CueKind::Default, &tg.cmd);
                     self.keypress_count += 1;
                     self.last_command = tg.cmd.clone();
                     eprintln!(
@@ -1285,6 +1299,13 @@ impl LiveProcessor {
                     }
                 }
             }
+            // Cue tone: a toggle is audible as "on"/"off"; everything else uses the global preset.
+            let cue_kind = match mode {
+                CommandMode::Toggle if toggle_release => crate::feedback::CueKind::Off,
+                CommandMode::Toggle => crate::feedback::CueKind::On,
+                _ => crate::feedback::CueKind::Default,
+            };
+            self.cue.play(cue_kind, &tg.cmd);
             // Passive recording slices: v2 triggers are dumped according to learn_enabled;
             // frame uses v2's own frame number (in v2 mode global_frame does not advance and would collide at 0)
             self.keypress_count += 1;

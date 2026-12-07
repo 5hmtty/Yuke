@@ -9,7 +9,10 @@
 use anyhow::Context;
 use std::collections::{BTreeMap, HashMap};
 
-const CACHE_VERSION: u32 = 7; // 7: identity-window default changed (0.16 -> 0.04)
+const CACHE_VERSION: u32 = 9; // 9: per-recording active rows for the row-stream DTW; 8: template rows and nuclei use the live front-end/counter path
+/// Bounds a loaded cache entry: an 80 ms row grid over a spoken phrase stays far below these.
+const MAX_TPL_ROWS: usize = 256;
+const MAX_TPL_TOTAL_ROWS: usize = 1024;
 
 fn cache_version() -> u32 {
     CACHE_VERSION
@@ -146,6 +149,9 @@ struct CmdEntry {
     /// Sequence template (cache v2): expected nuclei = median nucleus count across recordings (>=1)
     #[serde(default)]
     exp_nuclei: usize,
+    /// Row-stream DTW reference (cache v9): per recording -> per 80 ms row -> embedding bits (active span, L2-normalized)
+    #[serde(default)]
+    rows_bits: Vec<Vec<Vec<u32>>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -251,6 +257,15 @@ fn entry_from_template(fingerprint: String, t: &crate::udkws_v2::CommandTemplate
             })
             .unwrap_or_default(),
         exp_nuclei: t.exp_nuclei,
+        rows_bits: t
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|row| row.iter().map(|x| x.to_bits()).collect())
+                    .collect()
+            })
+            .collect(),
     }
 }
 
@@ -272,6 +287,17 @@ fn template_from_entry(e: &CmdEntry) -> crate::udkws_v2::CommandTemplate {
                 .collect(),
             n: e.exp_nuclei,
         }),
+        rows: e
+            .rows_bits
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|row| row.iter().map(|&b| f32::from_bits(b)).collect())
+                    .collect()
+            })
+            .collect(),
+        phrase_len: 0,
+        force_single: false,
     }
 }
 
@@ -291,6 +317,15 @@ fn entry_is_valid(e: &CmdEntry, fingerprint: &str, out_dim: usize) -> bool {
                 && r.iter().all(|c| {
                     c.len() == out_dim && c.iter().all(|&b| f32::from_bits(b).is_finite())
                 })
+        })
+        // Row-sequence templates: bounded so a corrupt or truncated file cannot balloon the runtime set
+        && !e.rows_bits.is_empty()
+        && e.rows_bits.iter().all(|r| !r.is_empty() && r.len() <= MAX_TPL_ROWS)
+        && e.rows_bits.iter().map(Vec::len).sum::<usize>() <= MAX_TPL_TOTAL_ROWS
+        && e.rows_bits.iter().all(|r| {
+            r.iter().all(|row| {
+                row.len() == out_dim && row.iter().all(|&b| f32::from_bits(b).is_finite())
+            })
         })
 }
 
@@ -522,6 +557,7 @@ mod tests {
                 .map(|&n| vec![vec![0.25f32.to_bits(); 2]; n])
                 .collect(),
             exp_nuclei: exp,
+            rows_bits: vec![vec![vec![0.5f32.to_bits(); 2]; 3]],
         }
     }
 
@@ -590,6 +626,53 @@ mod tests {
                 entry_with(2, &[0]),
                 false,
             ),
+            (
+                "no row-stream templates",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.rows_bits.clear();
+                    e
+                },
+                false,
+            ),
+            (
+                "row-stream row of the wrong dimension",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.rows_bits[0][0].pop();
+                    e
+                },
+                false,
+            ),
+            (
+                "non-finite row-stream value",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.rows_bits[0][0][0] = f32::NAN.to_bits();
+                    e
+                },
+                false,
+            ),
+            (
+                "row-stream recording exceeds the per-recording row bound",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.rows_bits[0] = vec![vec![0.5f32.to_bits(); 2]; MAX_TPL_ROWS + 1];
+                    e
+                },
+                false,
+            ),
+            (
+                "row-stream total exceeds the per-command row bound",
+                {
+                    let mut e = entry_with(1, &[]);
+                    e.rows_bits = (0..5)
+                        .map(|_| vec![vec![0.5f32.to_bits(); 2]; MAX_TPL_ROWS])
+                        .collect();
+                    e
+                },
+                false,
+            ),
         ];
         for (label, e, want) in cases {
             assert_eq!(entry_is_valid(&e, "fp", dim), want, "{label}");
@@ -601,6 +684,22 @@ mod tests {
         let template = template_from_entry(&entry_with(3, &[]));
         assert_eq!(template.exp_nuclei, 3);
         assert!(template.seq.is_none());
+    }
+
+    #[test]
+    fn template_row_sequences_roundtrip_bit_for_bit() {
+        let t = crate::udkws_v2::CommandTemplate {
+            centroid: vec![0.5, -0.5],
+            med_rows: 10.0,
+            exp_nuclei: 2,
+            seq: None,
+            rows: vec![vec![vec![0.25, 0.75], vec![-0.5, 0.0]]],
+            phrase_len: 0,
+            force_single: false,
+        };
+        let back = template_from_entry(&entry_from_template("fp".into(), &t));
+        assert_eq!(back.rows, t.rows);
+        assert_eq!(back.phrase_len, 0, "phrase_len is policy, not cache data");
     }
 
     // -- Pure logic --
@@ -672,6 +771,7 @@ mod tests {
                     med_rows_bits: u64s[3],
                     seq_bits: vec![vec![u32s[..4].to_vec(), u32s[4..8].to_vec()]],
                     exp_nuclei: 2,
+                    rows_bits: vec![vec![u32s[..4].to_vec(), u32s[4..8].to_vec()]],
                 },
             )]),
         };
@@ -685,6 +785,7 @@ mod tests {
             doc.commands["c"].med_rows_bits
         );
         assert_eq!(back.commands["c"].seq_bits, doc.commands["c"].seq_bits);
+        assert_eq!(back.commands["c"].rows_bits, doc.commands["c"].rows_bits);
         assert_eq!(back.commands["c"].exp_nuclei, 2);
         assert_eq!(
             f64::from_bits(back.commands["c"].med_rows_bits).to_bits(),

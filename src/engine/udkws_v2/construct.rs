@@ -157,6 +157,8 @@ pub(super) fn plan_templates(
             phrase_cap[i].max(1)
         };
         t.exp_nuclei = crate::config::apply_multi_override(from_templates, multi_ov[i]);
+        t.phrase_len = phrase_cap[i];
+        t.force_single = multi_ov[i] == Some(false);
         if multi_ov[i] == Some(false) || phrase_cap[i] < 2 {
             t.seq = None;
         }
@@ -185,6 +187,9 @@ mod tests {
                 recs: vec![vec![vec![0.0; 2]]],
                 n,
             }),
+            rows: vec![],
+            phrase_len: 0,
+            force_single: false,
         }
     }
 
@@ -239,6 +244,10 @@ mod tests {
                 want_seq,
                 "phrase={phrase} ov={ov:?} built={built} seq={seq_n:?}"
             );
+            assert_eq!(
+                per_cmd[0].phrase_len, phrase,
+                "phrase={phrase} ov={ov:?} built={built} seq={seq_n:?}"
+            );
         }
     }
 
@@ -248,10 +257,18 @@ mod tests {
     fn plan_templates_is_idempotent() {
         let mut per_cmd = [tpl(2, Some(2))];
         plan_templates(&mut per_cmd, &[3], &[None]);
-        let once = (per_cmd[0].exp_nuclei, per_cmd[0].seq.is_some());
+        let once = (
+            per_cmd[0].exp_nuclei,
+            per_cmd[0].seq.is_some(),
+            per_cmd[0].phrase_len,
+        );
         plan_templates(&mut per_cmd, &[3], &[None]);
         assert_eq!(
-            (per_cmd[0].exp_nuclei, per_cmd[0].seq.is_some()),
+            (
+                per_cmd[0].exp_nuclei,
+                per_cmd[0].seq.is_some(),
+                per_cmd[0].phrase_len,
+            ),
             once,
             "a second application must not build a sequence back or inflate the count"
         );

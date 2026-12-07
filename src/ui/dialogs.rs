@@ -203,10 +203,6 @@ impl ViqApp {
         }
         ui.separator();
 
-        if self.rec_counts.get(cmd).copied().unwrap_or(0) == 0 {
-            ui.colored_label(WARN_COLOR, t(k::UI_HINT_NO_RECS));
-        }
-
         let mut mode_sel = cur_mode.clone();
         ui.horizontal(|ui| {
             ui.label(t(k::UI_LBL_TRIGGER_MODE));
@@ -465,10 +461,7 @@ impl ViqApp {
                 hints.push((
                     crate::lang::tf(
                         k::MSG_RECORDING_ELAPSED,
-                        &[
-                            ("{elapsed}", &format!("{elapsed:.1}")),
-                            ("{phrase}", &phrase),
-                        ],
+                        &[("{elapsed}", &format!("{elapsed:.1}"))],
                     ),
                     true,
                 ));
@@ -480,6 +473,11 @@ impl ViqApp {
             ui.label(t(k::UI_LBL_RECORDINGS));
             super::pages::count_badge(ui, self.rec_list.len());
         });
+        // Shown once, under the action row: hiding it here cannot move the record button, and once
+        // any take exists the line disappears for good instead of leaving a gap.
+        if !self.rec_counts.values().any(|&n| n > 0) {
+            ui.colored_label(WARN_COLOR, t(k::UI_HINT_NO_RECS));
+        }
         let list_h = (ui.available_height() - 44.0).max(60.0);
         let rh = ui.spacing().interact_size.y;
         if let Some((col, desc)) = self.rec_sort {
@@ -1439,24 +1437,210 @@ impl ViqApp {
     pub(super) fn exec_confirm(&mut self, conf: Confirm) {
         match conf {
             Confirm::RegenAll { .. } => self.start_proto_full(),
-            // "Optimise recognition": persists and prompts for a restart; it does not regenerate on the spot (both directions alike).
-            // Either direction invalidates the templates (the cache version includes the switch) and a full rebuild happens at load time, at equal cost;
-            // and this process's front end is locked by a OnceLock (udkws_v2::frame_mean_norm has no setter), so
-            // recomputing now would inevitably use the old one and force another full pass after restart -- one wasted full encode.
-            Confirm::BoostRecognition { enable } => {
-                self.settings.frame_mean_norm = enable;
-                self.persist_settings();
-                self.status = t(k::MSG_BOOST_SWITCH_SAVED);
-            }
-            Confirm::NoiseModel { enable } => {
-                self.settings.noise_model = enable;
-                self.persist_settings();
-                self.status = t(k::MSG_NOISE_MODEL_SAVED);
-            }
         }
     }
 
     /// Destructive-action confirmation and rename dialogs (called every frame from update, single entry point)
+    /// Cue-tone window: master switch, volume, the tone for ordinary commands, the two toggle
+    /// rows, and (collapsed by default) the table of commands that speak.
+    pub(super) fn draw_cue_window(&mut self, ctx: &egui::Context) {
+        if !self.cue_open {
+            return;
+        }
+        let mut open = true;
+        let mut enabled = self.settings.cue_enabled;
+        let mut volume = self.settings.cue_volume;
+        let mut preset = self.settings.cue_preset.clone();
+        let mut on = self.settings.cue_on.clone();
+        let mut off = self.settings.cue_off.clone();
+        let mut muted = self.settings.cue_muted.clone();
+        let mut table_open = self.cue_table_open;
+        // Dragging the slider changes the value every frame; audition at most every 200 ms.
+        let may_preview = self
+            .cue_preview_at
+            .map_or(true, |t| t.elapsed() > std::time::Duration::from_millis(200));
+        let mut preview: Option<String> = None;
+        let mut dirty = false;
+
+        // Rows for the trigger table: every configured command, with its cue switched on by default.
+        let rows: Vec<(String, String, bool)> = self
+            .cfg
+            .get("commands")
+            .and_then(|v| v.as_object())
+            .map(|o| {
+                o.keys()
+                    .map(|id| {
+                        (
+                            id.clone(),
+                            self.cmd_display(id),
+                            !self.settings.cue_muted.iter().any(|m| m == id),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        egui::Window::new(t(k::UI_LBL_FEEDBACK))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                if ui
+                    .checkbox(&mut enabled, t(k::UI_CHK_CUE_ENABLED))
+                    .changed()
+                {
+                    dirty = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(t(k::UI_LBL_CUE_VOLUME));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut volume, 0.0..=1.0)
+                                .show_value(false)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                        if may_preview {
+                            preview = Some(preset.clone());
+                        }
+                    }
+                    ui.label(format!("{:.0}%", volume * 100.0));
+                });
+                ui.separator();
+                ui.label(egui::RichText::new(t(k::UI_LBL_CUE_TAP)).strong());
+                egui::Grid::new("cue_preset_grid")
+                    .num_columns(4)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        for (i, id) in crate::feedback::Preset::ALL.into_iter().enumerate() {
+                            if ui
+                                .radio_value(&mut preset, id.id().to_string(), t(super::cue_preset_key(id.id())))
+                                .changed()
+                            {
+                                dirty = true;
+                                preview = Some(id.id().to_string());
+                            }
+                            if i % 4 == 3 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(t(k::UI_LBL_CUE_TOGGLE)).strong());
+                let mut toggle_row = |ui: &mut egui::Ui, salt: &str, val: &mut String, label: String| {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        egui::ComboBox::from_id_salt(salt)
+                            .selected_text(t(super::cue_preset_key(val)))
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for id in crate::feedback::Preset::ALL {
+                                    if ui
+                                        .selectable_label(val.as_str() == id.id(), t(super::cue_preset_key(id.id())))
+                                        .clicked()
+                                    {
+                                        // Re-picking the current tone still auditions it.
+                                        if val.as_str() != id.id() {
+                                            *val = id.id().to_string();
+                                            dirty = true;
+                                        }
+                                        preview = Some(id.id().to_string());
+                                    }
+                                }
+                            });
+                    });
+                };
+                toggle_row(ui, "cue_toggle_on", &mut on, t(k::UI_LBL_CUE_TOGGLE_ON));
+                toggle_row(ui, "cue_toggle_off", &mut off, t(k::UI_LBL_CUE_TOGGLE_OFF));
+                ui.add_space(6.0);
+                ui.separator();
+                if ui.button(t(k::UI_BTN_CUE_MANAGE)).clicked() {
+                    table_open = !table_open;
+                }
+                if table_open {
+                    let rh = ui.spacing().interact_size.y;
+                    let mut toggle_all: Option<bool> = None;
+                    let mut row_toggles: Vec<(String, bool)> = Vec::new();
+                    let all_on = rows.iter().all(|r| r.2);
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        egui_extras::TableBuilder::new(ui)
+                            .id_salt("cue_cmd_table")
+                            .striped(true)
+                            .min_scrolled_height(60.0)
+                            .max_scroll_height(180.0)
+                            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                            .column(egui_extras::Column::initial(60.0).at_least(52.0))
+                            .column(egui_extras::Column::remainder().at_least(90.0))
+                            .header(rh, |mut header| {
+                                // Header checkbox: one click selects all, like the pronunciation list.
+                                header.col(|ui| {
+                                    let mut v = all_on;
+                                    if ui.checkbox(&mut v, t(k::UI_TBL_ENABLED)).changed() {
+                                        toggle_all = Some(v);
+                                    }
+                                });
+                                header.col(|ui| {
+                                    ui.weak(t(k::UI_TBL_NAME));
+                                });
+                            })
+                            .body(|mut body| {
+                                for (id, label, on) in &rows {
+                                    body.row(rh, |mut row| {
+                                        row.col(|ui| {
+                                            let mut v = *on;
+                                            if ui.checkbox(&mut v, "").changed() && v != *on {
+                                                row_toggles.push((id.clone(), v));
+                                            }
+                                        });
+                                        row.col(|ui| {
+                                            ui.label(label);
+                                        });
+                                    });
+                                }
+                            });
+                    });
+                    if let Some(all) = toggle_all {
+                        if all {
+                            muted.clear();
+                        } else {
+                            muted = rows.iter().map(|r| r.0.clone()).collect();
+                        }
+                        dirty = true;
+                    }
+                    for (id, want) in row_toggles {
+                        if want {
+                            muted.retain(|m| m != &id);
+                        } else if !muted.contains(&id) {
+                            muted.push(id);
+                        }
+                        dirty = true;
+                    }
+                }
+            });
+
+        if dirty {
+            self.settings.cue_enabled = enabled;
+            self.settings.cue_volume = volume;
+            self.settings.cue_preset = preset;
+            self.settings.cue_on = on;
+            self.settings.cue_off = off;
+            self.settings.cue_muted = muted;
+            self.persist_settings();
+            self.push_cue();
+        }
+        if let Some(id) = preview {
+            self.cue
+                .preview(crate::feedback::Preset::from_id(&id).unwrap_or_default());
+            self.cue_preview_at = Some(std::time::Instant::now());
+        }
+        self.cue_open = open;
+        self.cue_table_open = table_open;
+    }
+
     pub(super) fn draw_modals(&mut self, ctx: &egui::Context) {
         if self.about_open {
             let ver = env!("CARGO_PKG_VERSION");
@@ -1522,13 +1706,7 @@ impl ViqApp {
                     t(k::UI_BTN_REBUILD_TEMPLATE),
                     crate::tfmt!(k::MSG_CONFIRM_REBUILD_ALL, cmds, recs),
                 ),
-                Confirm::BoostRecognition { .. } => (
-                    t(k::UI_CHK_BOOST_RECOGNITION),
-                    t(k::MSG_CONFIRM_BOOST_REGEN),
-                ),
-                Confirm::NoiseModel { .. } => {
-                    (t(k::UI_CHK_NOISE_MODEL), t(k::MSG_CONFIRM_NOISE_MODEL))
-                }
+
             };
             let mut exec = false;
             egui::Window::new(title)

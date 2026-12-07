@@ -54,6 +54,16 @@ pub(super) fn count_badge(ui: &mut egui::Ui, n: usize) {
         });
 }
 
+/// Put the next widget's right edge on the value column's right edge (160 pt). The offset is
+/// computed from the cursor rather than hard-coded, so an enclosing layout's leading inset does
+/// not push the box past the column.
+fn pad_to_value_edge(ui: &mut egui::Ui) {
+    // `available_width` is the room left in the value column; capping at 160 keeps the helper safe
+    // if a caller ever lays it out outside the grid.
+    let room = ui.available_width().min(160.0);
+    ui.add_space((room - ui.spacing().icon_width).max(0.0));
+}
+
 fn settings_grid(id: &str, ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
     egui::Grid::new(id)
         .num_columns(2)
@@ -313,7 +323,7 @@ impl ViqApp {
                     )
                 });
             }
-            let (vol, speaking, count, rejected, silent_frames) =
+            let (vol, speaking, count, rejected, _silent_frames) =
                 snap.unwrap_or((0.0, false, 0, 0, 0i64));
             let enabled_n = self
                 .cfg
@@ -342,9 +352,6 @@ impl ViqApp {
                 } else {
                     t(k::UI_LBL_MUTED)
                 });
-                if self.ctx.is_some() && silent_frames > 600 {
-                    ui.colored_label(egui::Color32::from_rgb(230, 90, 90), t(k::MSG_WARN_NO_MIC));
-                }
                 ui.separator();
                 ui.label(crate::lang::tf(
                     k::UI_LBL_SUMMARY,
@@ -993,34 +1000,45 @@ impl ViqApp {
                         ui.end_row();
                         ui.label(t(k::UI_LBL_GATE));
                         ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.act_gate_buf)
-                                    .desired_width(160.0),
-                            );
-                            let entered =
-                                resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if entered {
-                                let text = self.act_gate_buf.trim().to_string();
-                                let parsed = if text.is_empty() {
-                                    Ok(-50.0)
-                                } else {
-                                    text.parse::<f64>()
-                                };
-                                match parsed {
-                                    Ok(v) if (-75.0..=-15.0).contains(&v) => {
-                                        self.settings.act_gate_db = v;
-                                        self.act_gate_buf = format!("{}", v);
-                                        self.persist_settings();
-                                        self.apply_live_tuning(crate::udkws_v2::EngineOverrides {
-                                            act_db: Some(v),
-                                            ..Default::default()
-                                        });
-                                        self.status = crate::tfmt!(k::MSG_GATE_APPLIED, v);
-                                    }
-                                    _ => {
-                                        self.act_gate_buf =
-                                            format!("{}", self.settings.act_gate_db);
-                                        self.status = t(k::UI_HINT_GATE_RANGE);
+                            if self.settings.act_gate_auto {
+                                let mut shown = format!("{:.1}", self.current_gate());
+                                let _ = ui.add_enabled(
+                                    false,
+                                    egui::TextEdit::singleline(&mut shown).desired_width(160.0),
+                                );
+                                ui.weak(t(k::UI_HINT_GATE_AUTO_CURRENT));
+                            } else {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.act_gate_buf)
+                                        .desired_width(160.0),
+                                );
+                                let entered = resp.lost_focus()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if entered {
+                                    let text = self.act_gate_buf.trim().to_string();
+                                    let parsed = if text.is_empty() {
+                                        Ok(-50.0)
+                                    } else {
+                                        text.parse::<f64>()
+                                    };
+                                    match parsed {
+                                        Ok(v) if (-75.0..=-15.0).contains(&v) => {
+                                            self.settings.act_gate_db = v;
+                                            self.act_gate_buf = format!("{}", v);
+                                            self.persist_settings();
+                                            self.apply_live_tuning(
+                                                crate::udkws_v2::EngineOverrides {
+                                                    act_db: Some(v),
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            self.status = crate::tfmt!(k::MSG_GATE_APPLIED, v);
+                                        }
+                                        _ => {
+                                            self.act_gate_buf =
+                                                format!("{}", self.settings.act_gate_db);
+                                            self.status = t(k::UI_HINT_GATE_RANGE);
+                                        }
                                     }
                                 }
                             }
@@ -1028,13 +1046,20 @@ impl ViqApp {
                         ui.end_row();
                         ui.label(t(k::UI_CHK_AUTO_GATE));
                         ui.horizontal(|ui| {
-                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            pad_to_value_edge(ui);
                             let mut auto = self.settings.act_gate_auto;
                             if ui.checkbox(&mut auto, "").changed() {
                                 self.settings.act_gate_auto = auto;
+                                if !auto {
+                                    self.act_gate_buf =
+                                        format!("{}", self.settings.act_gate_db);
+                                }
                                 self.persist_settings();
                                 self.apply_live_tuning(crate::udkws_v2::EngineOverrides {
                                     auto_gate: Some(auto),
+                                    // Turning auto off must return to the manual value instead of
+                                    // keeping the last auto-adjusted one.
+                                    act_db: (!auto).then_some(self.settings.act_gate_db),
                                     ..Default::default()
                                 });
                                 self.status = if self.ctx.is_some() {
@@ -1043,22 +1068,39 @@ impl ViqApp {
                                     t(k::MSG_SAVED_NEXT_START)
                                 };
                             }
-                            if auto {
-                                ui.weak(t(k::UI_HINT_GATE_MANUAL_START));
-                            }
                         });
                         ui.end_row();
-                        ui.label(t(k::UI_CHK_NOISE_MODEL))
-                            .on_hover_text(t(k::UI_HINT_NOISE_MODEL));
+                        ui.label(t(k::UI_CHK_NOISE_MODEL));
                         ui.horizontal(|ui| {
-                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            pad_to_value_edge(ui);
                             let mut n = self.settings.noise_model;
                             if ui.checkbox(&mut n, "").changed() {
-                                self.confirm = Some(Confirm::NoiseModel { enable: n });
+                                // No confirmation: the templates are rebuilt from the recordings on the
+                                // next start, and that costs seconds rather than minutes.
+                                self.settings.noise_model = n;
+                                self.persist_settings();
+                                self.status = t(k::MSG_NOISE_MODEL_SAVED);
                             }
+                            ui.label("ⓘ").on_hover_text(t(k::UI_HINT_NOISE_MODEL));
                         });
                         ui.end_row();
-                        // "Optimise recognition" has moved to the "Experimental" section at the end of the page.
+                        // Multi-syllable priority: a single-syllable hit is held briefly so a longer command
+                        // starting at the same point can claim it.
+                        ui.label(t(k::UI_CHK_SINGLE_WAIT));
+                        ui.horizontal(|ui| {
+                            pad_to_value_edge(ui);
+                            let mut b = self.settings.single_wait;
+                            if ui.checkbox(&mut b, "").changed() {
+                                self.settings.single_wait = b;
+                                self.persist_settings();
+                                self.apply_live_tuning(crate::udkws_v2::EngineOverrides {
+                                    single_wait: Some(b),
+                                    ..Default::default()
+                                });
+                            }
+                            ui.label("ⓘ").on_hover_text(t(k::UI_HINT_SINGLE_WAIT));
+                        });
+                        ui.end_row();
 
                         // -- General --
                         ui.vertical(|ui| {
@@ -1093,7 +1135,7 @@ impl ViqApp {
 
                         ui.label(t(k::UI_BTN_CHECK_UPDATE));
                         ui.horizontal(|ui| {
-                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            pad_to_value_edge(ui);
                             let mut on = self.settings.update_check_enabled;
                             if ui.checkbox(&mut on, "").changed() {
                                 self.settings.update_check_enabled = on;
@@ -1105,7 +1147,7 @@ impl ViqApp {
                         // -- Key HUD (semi-transparent key-state overlay) --
                         ui.label(t(k::UI_LBL_HUD));
                         ui.horizontal(|ui| {
-                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            pad_to_value_edge(ui);
                             let mut on = self.settings.hud_enabled;
                             if ui.checkbox(&mut on, "").changed() {
                                 self.settings.hud_enabled = on;
@@ -1116,10 +1158,23 @@ impl ViqApp {
                             }
                         });
                         ui.end_row();
+                        // A failed start keeps the persisted intent, so the checkbox stays on and
+                        // this line explains why no overlay appeared.
+                        if let HudSlot::Failed(e) = &self.hud {
+                            if self.settings.hud_enabled {
+                                ui.label("");
+                                ui.label(
+                                    egui::RichText::new(t(k::UI_HINT_HUD_FAILED))
+                                        .color(egui::Color32::from_rgb(198, 96, 96)),
+                                )
+                                .on_hover_text(e.as_str());
+                                ui.end_row();
+                            }
+                        }
 
                         ui.label(t(k::UI_LBL_HUD_EDIT));
                         ui.horizontal(|ui| {
-                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            pad_to_value_edge(ui);
                             let mut edit = self.settings.hud_edit;
                             let resp = ui.add_enabled(
                                 self.settings.hud_enabled,
@@ -1130,8 +1185,8 @@ impl ViqApp {
                                 crate::hud::set_edit_mode(edit);
                                 if !edit {
                                     self.remember_hud_rect();
-                                    self.persist_settings();
                                 }
+                                self.persist_settings();
                                 self.status = t(k::MSG_SAVED_LIVE);
                             }
                             ui.weak(t(k::UI_HINT_HUD_EDIT));
@@ -1162,6 +1217,16 @@ impl ViqApp {
                                 .size(12.0)
                                 .color(ui.visuals().weak_text_color()),
                             );
+                        });
+                        ui.end_row();
+
+                        // -- Trigger cue tone (sound feedback; the HUD is invisible in VR) --
+                        ui.label(t(k::UI_LBL_FEEDBACK));
+                        ui.horizontal(|ui| {
+                            // Left-aligned on purpose: the cue button is a full-width action, not a toggle.
+                            if ui.button(t(k::UI_BTN_MANAGE)).clicked() {
+                                self.cue_open = true;
+                            }
                         });
                         ui.end_row();
 
@@ -1264,22 +1329,6 @@ impl ViqApp {
                             ui.add_space(2.0);
                         });
                         ui.end_row();
-                        // Optimise recognition: per-frame cross-dimension mean removal in the front-end log-mel (dropping c0),
-                        // cancelling the additive constant that gain and distance introduce in the log domain.
-                        // ⚠ Both enabling and disabling require regenerating the templates: the cache version includes this switch,
-                        // so the two states never share a cache and a full rebuild happens at load time in either direction.
-                        // The rebuild is deliberately not done on the spot: frame_mean_norm() is a OnceLock with no setter, so the
-                        // front end cannot change within a process -- recomputing here would only reuse the old one (wasted work).
-                        ui.label(t(k::UI_CHK_BOOST_RECOGNITION));
-                        ui.horizontal(|ui| {
-                            ui.add_space(160.0 - ui.spacing().icon_width);
-                            // The checkbox renders from a local copy: cancelling the confirmation rolls the settings value back on the next frame.
-                            let mut b = self.settings.frame_mean_norm;
-                            if ui.checkbox(&mut b, "").changed() {
-                                self.confirm = Some(Confirm::BoostRecognition { enable: b });
-                            }
-                        });
-                        ui.end_row();
                         // Response speed: a drag bar with four discrete steps (plus 0).
                         ui.label(t(k::UI_LBL_RESPONSIVENESS));
                         ui.horizontal(|ui| {
@@ -1358,7 +1407,7 @@ impl ViqApp {
                         ui.end_row();
                         ui.label(t(k::UI_CHK_NONVOICE_REJECT));
                         ui.horizontal(|ui| {
-                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            pad_to_value_edge(ui);
                             let mut vad = self.settings.vad_gate;
                             if ui.checkbox(&mut vad, "").changed() {
                                 self.settings.vad_gate = vad;
@@ -1369,7 +1418,7 @@ impl ViqApp {
                         ui.end_row();
                         ui.label(t(k::UI_CHK_SPEAKER_VERIFY));
                         ui.horizontal(|ui| {
-                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            pad_to_value_edge(ui);
                             let available = crate::sv::model_available();
                             // With the optional model missing the checkbox is
                             // disabled and shown empty, not checked-but-disabled.

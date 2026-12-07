@@ -757,6 +757,30 @@ mod tests {
         );
     }
 
+    /// A disabled command must never become a match candidate: it stays in commands.json, but the
+    /// engine's command list (and therefore its templates) must not contain it, otherwise it steals
+    /// nuclei from the enabled commands.
+    #[test]
+    fn disabled_commands_never_reach_the_command_list() {
+        let raw = serde_json::json!({
+            "commands": {
+                "on": {"enabled": true, "key": "A", "mode": "tap"},
+                "off": {"enabled": false, "key": "B", "mode": "tap"},
+                "implicit": {"key": "C", "mode": "tap"},
+            }
+        });
+        let cfg = CommandConfig::from_values(raw).unwrap();
+        assert!(cfg.commands.contains_key("on"));
+        assert!(
+            cfg.commands.contains_key("implicit"),
+            "a missing enabled flag means enabled"
+        );
+        assert!(
+            !cfg.commands.contains_key("off"),
+            "a disabled command must not be a match candidate"
+        );
+    }
+
     #[test]
     fn macro_reentry_parse_defaults_and_tri_state() {
         let mk_raw = |reentry: Option<&str>| {

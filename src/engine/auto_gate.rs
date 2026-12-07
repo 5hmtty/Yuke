@@ -2,9 +2,12 @@
 //!
 //! Decision rule:
 //! ```text
-//! noise floor nf = P20(F1 band-pass envelope in dB over the last <=25 s)
-//! gate           = clamp(nf + 10 dB, -70, -25)
+//! noise floor nf = P20(raw full-band envelope in dB over the last <=25 s)
+//! speech_ref     = P95(raw envelope in the 80 ms around recent accepted hits, once >= 2 hits)
+//! gate           = clamp(max(nf + 10 dB, speech_ref - 35 dB), -70, -25)
 //! ```
+//! The speech term only raises the gate: a hardware-muted or very quiet noise floor cannot
+//! pull the gate below the level where accepted speech is still clearly above it.
 
 //! Re-evaluated once per second ([`CHUNK`]) and constant in between; each step is limited to +/-[`MAX_STEP`] dB,
 //! moves smaller than [`DEADZONE`] are ignored, and the first adjustment of a session (`aggressive`) skips the step clamp.
@@ -16,11 +19,15 @@ pub const LOOKBACK_MAX: usize = 2500;
 /// Minimum frame count: no decision below this (the gate stays put for the first 2 s of a session).
 pub const MIN_FRAMES: usize = 200;
 const MARGIN: f64 = 10.0;
+/// Distance below the recent speech P95 used as the speech-relative gate.
+pub const SPEECH_MARGIN: f64 = 35.0;
 /// Step clamp of ±3 dB per tick (= 3 dB/s): a physical upper bound on churn.
 const MAX_STEP: f64 = 3.0;
 const DEADZONE: f64 = 1.0;
 const FLOOR: f64 = -70.0;
 const CEILING: f64 = -25.0;
+/// Conservative gate used before the first adjustment; auto mode must not start from the manual value.
+pub const START_GATE: f64 = FLOOR;
 
 /// Result of one tick.
 pub struct Decision {
@@ -74,8 +81,14 @@ fn decide(cand: f64, gate: f64, nf_est: f64, reason: String, aggressive: bool) -
     }
 }
 
-/// One automatic gate decision.
-pub fn tick(env_tail: &[f64], gate: f64, aggressive: bool) -> Decision {
+/// One automatic gate decision. `speech_ref` (raw-envelope P95 of recent accepted hits) can raise
+/// the gate above the noise-floor branch; `None` leaves the original P20+margin behaviour.
+pub fn tick(
+    env_tail: &[f64],
+    gate: f64,
+    aggressive: bool,
+    speech_ref: Option<f64>,
+) -> Decision {
     if env_tail.len() < MIN_FRAMES {
         return Decision {
             new_gate: None,
@@ -88,14 +101,16 @@ pub fn tick(env_tail: &[f64], gate: f64, aggressive: bool) -> Decision {
     let mut sorted = win.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let p20 = percentile(&sorted, 20.0);
-    let cand = p20 + MARGIN;
-    decide(
-        cand,
-        gate,
-        p20,
-        format!("P20 window {:.1}s", take as f64 / 100.0),
-        aggressive,
-    )
+    let mut cand = p20 + MARGIN;
+    let mut reason = format!("P20 window {:.1}s", take as f64 / 100.0);
+    if let Some(s) = speech_ref {
+        let speech_gate = s - SPEECH_MARGIN;
+        if speech_gate > cand {
+            cand = speech_gate;
+            reason = format!("{reason}; speech {s:.1}-{SPEECH_MARGIN:.0}");
+        }
+    }
+    decide(cand, gate, p20, reason, aggressive)
 }
 
 #[cfg(test)]
@@ -109,7 +124,7 @@ mod tests {
     #[test]
     fn steady_noise_converges_then_freezes() {
         let env = vec![-50.0; W];
-        let d = tick(&env, -30.0, true);
+        let d = tick(&env, -30.0, true, None);
         assert_eq!(
             d.new_gate,
             Some(-40.0),
@@ -117,7 +132,7 @@ mod tests {
             d.reason
         );
         assert_eq!(d.nf_est, Some(-50.0));
-        let d2 = tick(&env, d.new_gate.unwrap(), false);
+        let d2 = tick(&env, d.new_gate.unwrap(), false, None);
         assert_eq!(d2.new_gate, None, "already in place: frozen, reason={}", d2.reason);
     }
 
@@ -128,7 +143,7 @@ mod tests {
         for i in 0..W {
             env.push(if i % 25 < 4 { -25.0 } else { -50.0 });
         }
-        let d = tick(&env, -40.0, false);
+        let d = tick(&env, -40.0, false, None);
         assert_eq!(
             d.nf_est,
             Some(-50.0),
@@ -144,7 +159,7 @@ mod tests {
         for i in 0..W {
             env.push(if i % 10 < 9 { -30.0 } else { -60.0 });
         }
-        let d = tick(&env, -40.0, true);
+        let d = tick(&env, -40.0, true, None);
         // P20 = -30 (90% of frames at -30) -> candidate -20 -> clamped to the -25 ceiling
         assert_eq!(d.new_gate, Some(-25.0), "reason={}", d.reason);
     }
@@ -155,23 +170,43 @@ mod tests {
         let env = vec![-80.0; W];
         let mut gate = -40.0;
         for k in 1..=3 {
-            let d = tick(&env, gate, false);
+            let d = tick(&env, gate, false, None);
             assert_eq!(d.new_gate, Some(gate - 3.0), "tick {k} should drop exactly 3 dB");
             gate = d.new_gate.unwrap();
         }
         // Aggressive first adjustment: straight to floor (candidate -70 is inside the hard bounds)
-        let d = tick(&env, -40.0, true);
+        let d = tick(&env, -40.0, true, None);
         assert_eq!(d.new_gate, Some(-70.0), "reason={}", d.reason);
     }
 
     /// Hard bounds: very quiet floor -> -70; very loud steady noise -> -25.
     #[test]
     fn hard_bounds_apply() {
-        let d = tick(&vec![-95.0; W], -40.0, true);
+        let d = tick(&vec![-95.0; W], -40.0, true, None);
         assert_eq!(d.new_gate, Some(-70.0), "reason={}", d.reason);
-        let d2 = tick(&vec![-20.0; LOOKBACK_MAX], -40.0, true);
+        let d2 = tick(&vec![-20.0; LOOKBACK_MAX], -40.0, true, None);
         assert_eq!(d2.new_gate, Some(-25.0), "reason={}", d2.reason);
     }
 
+    #[test]
+    fn speech_ref_raises_the_noise_floor_gate() {
+        let env = vec![-80.0; W]; // P20 -80 -> noise branch -70
+        let d = tick(&env, -70.0, true, Some(-20.0)); // speech branch -55
+        assert_eq!(d.new_gate, Some(-55.0), "reason={}", d.reason);
+    }
+
+    #[test]
+    fn speech_ref_never_lowers_the_noise_floor_gate() {
+        let env = vec![-50.0; W]; // noise branch -40
+        let d = tick(&env, -40.0, true, Some(-90.0)); // speech branch -125
+        assert_eq!(d.new_gate, None, "reason={}", d.reason);
+    }
+
+    #[test]
+    fn speech_ref_respects_the_step_clamp() {
+        let env = vec![-80.0; W]; // noise branch -70
+        let d = tick(&env, -70.0, false, Some(-20.0)); // target -55, clamped to +3
+        assert_eq!(d.new_gate, Some(-67.0), "reason={}", d.reason);
+    }
 
 }
