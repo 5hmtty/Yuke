@@ -86,7 +86,7 @@
  "msg_keys_paused": "Keys paused (recognition continues, no keys)",
  "msg_keys_resumed": "Keys resumed",
  "msg_launching_osk": "Launching Windows on-screen keyboard (osk.exe)",
- "msg_log_key_press": "[{ts}] command \"{cmd}\" → key {key}{conf} ({count} times, session {sec}s)",
+ "msg_log_key_press": "[{ts}] command \"{cmd}\" → key {key} ({count} times, session {sec}s){conf}",
  "msg_log_macro_trigger": "[{ts}] macro \"{cmd}\" ({key}, {count} times, session {sec}s){conf}",
  "msg_log_note_mutex": "↳ mutex-released {key} ({cmd})",
  "msg_log_swallowed": "[{ts}] swallowed \"{cmd}\" (gated, session {sec}s)",
@@ -354,5 +354,7 @@
  "ui_lbl_cue_volume": "Volume",
  "ui_lbl_feedback": "Cue tone",
  "ui_btn_cue_manage": "Manage trigger commands",
- "ui_lbl_cue_tap": "Command tones"
+ "ui_lbl_cue_tap": "Command tones",
+ "msg_log_macro_actions": "{n} actions",
+ "ui_opt_on": "On"
 }

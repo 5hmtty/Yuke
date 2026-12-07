@@ -1210,19 +1210,14 @@ impl ViqApp {
                         ui.label(t(k::UI_LBL_FEEDBACK));
                         ui.horizontal(|ui| {
                             ui.add_space(160.0 - ui.spacing().icon_width);
-                            let text = if self.settings.cue_enabled {
-                                format!(
-                                    "{} · {:.0}%",
-                                    t(super::cue_preset_key(&self.settings.cue_preset)),
-                                    self.settings.cue_volume * 100.0
-                                )
-                            } else {
-                                t(k::UI_OPT_OFF)
-                            };
-                            ui.weak(text);
                             if ui.button(t(k::UI_BTN_MANAGE)).clicked() {
                                 self.cue_open = true;
                             }
+                            ui.weak(if self.settings.cue_enabled {
+                                t(k::UI_OPT_ON)
+                            } else {
+                                t(k::UI_OPT_OFF)
+                            });
                         });
                         ui.end_row();
 

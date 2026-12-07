@@ -86,7 +86,7 @@
  "msg_keys_paused": "已暂停触发（识别继续，不按键）",
  "msg_keys_resumed": "已恢复触发",
  "msg_launching_osk": "启动 Windows 屏幕键盘（osk.exe）",
- "msg_log_key_press": "[{ts}] 命令「{cmd}」→ 按键 {key}{conf}（累计 {count} 次，会话 {sec}s）",
+ "msg_log_key_press": "[{ts}] 命令「{cmd}」→ 按键 {key}（累计 {count} 次，会话 {sec}s）{conf}",
  "msg_log_macro_trigger": "[{ts}] 命令「{cmd}」宏触发（{key}，累计 {count} 次，会话 {sec}s）{conf}",
  "msg_log_note_mutex": "↳ 互斥松开 {key}（{cmd}）",
  "msg_log_swallowed": "[{ts}] 吞触发「{cmd}」（门控未放行，会话 {sec}s）",
@@ -354,5 +354,7 @@
  "ui_lbl_cue_volume": "音量",
  "ui_lbl_feedback": "提示音",
  "ui_btn_cue_manage": "管理触发命令",
- "ui_lbl_cue_tap": "点击类命令"
+ "ui_lbl_cue_tap": "点击类命令",
+ "msg_log_macro_actions": "{n} 个动作",
+ "ui_opt_on": "开"
 }

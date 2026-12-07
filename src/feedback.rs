@@ -18,8 +18,6 @@ const ATTACK_S: f32 = 0.008;
 /// Every cue is forced to silence over its last 10 ms so the file never ends on a step.
 const TAIL_S: f32 = 0.010;
 
-/// Presets the user can pick for ordinary commands.
-pub const GLOBAL_PRESETS: [&str; 6] = ["chime", "ding", "blip", "toot", "lowpulse", "double"];
 /// Everything a toggle row may select.
 pub const ALL_PRESETS: [&str; 8] = [
     "chime", "ding", "blip", "toot", "lowpulse", "double", "rising", "falling",

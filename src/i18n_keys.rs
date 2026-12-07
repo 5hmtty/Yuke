@@ -178,8 +178,10 @@ pub mod k {
     pub const MSG_KEYS_RESUMED: &str = "msg_keys_resumed";
     /// Launching Windows on-screen keyboard (osk.exe)
     pub const MSG_LAUNCHING_OSK: &str = "msg_launching_osk";
-    /// [{ts}] command "{cmd}" → key {key}{conf} ({count} times, session {sec}s)
+    /// [{ts}] command "{cmd}" → key {key} ({count} times, session {sec}s){conf}
     pub const MSG_LOG_KEY_PRESS: &str = "msg_log_key_press";
+    /// {n} actions
+    pub const MSG_LOG_MACRO_ACTIONS: &str = "msg_log_macro_actions";
     /// [{ts}] macro "{cmd}" ({key}, {count} times, session {sec}s){conf}
     pub const MSG_LOG_MACRO_TRIGGER: &str = "msg_log_macro_trigger";
     /// ↳ mutex-released {key} ({cmd})
@@ -646,6 +648,8 @@ pub mod k {
     pub const UI_OPT_NOT_SET: &str = "ui_opt_not_set";
     /// Off
     pub const UI_OPT_OFF: &str = "ui_opt_off";
+    /// On
+    pub const UI_OPT_ON: &str = "ui_opt_on";
     /// Press toggle
     pub const UI_OPT_PRESS_TOGGLE: &str = "ui_opt_press_toggle";
     /// Concurrent

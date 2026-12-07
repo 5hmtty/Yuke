@@ -1521,7 +1521,7 @@ impl ViqApp {
                     .num_columns(3)
                     .spacing([8.0, 4.0])
                     .show(ui, |ui| {
-                        for (i, id) in crate::feedback::GLOBAL_PRESETS.iter().enumerate() {
+                        for (i, id) in crate::feedback::ALL_PRESETS.iter().enumerate() {
                             if ui
                                 .radio_value(&mut preset, (*id).to_string(), t(super::cue_preset_key(id)))
                                 .changed()
@@ -1547,10 +1547,12 @@ impl ViqApp {
                                     if ui
                                         .selectable_label(val.as_str() == id, t(super::cue_preset_key(id)))
                                         .clicked()
-                                        && val.as_str() != id
                                     {
-                                        *val = id.to_string();
-                                        dirty = true;
+                                        // Re-picking the current tone still auditions it.
+                                        if val.as_str() != id {
+                                            *val = id.to_string();
+                                            dirty = true;
+                                        }
                                         preview = Some(id.to_string());
                                     }
                                 }
