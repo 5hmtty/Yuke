@@ -1209,7 +1209,7 @@ impl ViqApp {
                         // -- Trigger cue tone (sound feedback; the HUD is invisible in VR) --
                         ui.label(t(k::UI_LBL_FEEDBACK));
                         ui.horizontal(|ui| {
-                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            // Left-aligned on purpose: the cue button is a full-width action, not a toggle.
                             if ui.button(t(k::UI_BTN_MANAGE)).clicked() {
                                 self.cue_open = true;
                             }
