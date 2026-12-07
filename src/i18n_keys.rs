@@ -428,8 +428,8 @@ pub mod k {
     pub const UI_HINT_DISCLAIMER_KEYS: &str = "ui_hint_disclaimer_keys";
     /// Fire a multi-syllable command as soon as only one candidate remains, without waiting for the final syllable.
     pub const UI_HINT_EARLY_EMIT: &str = "ui_hint_early_emit";
-    /// manual gate is the starting point
-    pub const UI_HINT_GATE_MANUAL_START: &str = "ui_hint_gate_manual_start";
+    /// Auto gate (live)
+    pub const UI_HINT_GATE_AUTO_CURRENT: &str = "ui_hint_gate_auto_current";
     /// Activation gate: -75 to -15 (blank = -50)
     pub const UI_HINT_GATE_RANGE: &str = "ui_hint_gate_range";
     /// Hold while the sound continues

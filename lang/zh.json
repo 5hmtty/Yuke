@@ -211,7 +211,7 @@
  "ui_hint_app_tagline": "连续语音命令转按键工具——念词即按键。",
  "ui_hint_disclaimer_keys": "模拟按键工具：请遵守目标游戏用户协议，账号风险自负。仅发送标准键盘事件，不读取内存、不注入。",
  "ui_hint_early_emit": "多字命令只剩一个候选时立即触发，不再等待最后一个音节。",
- "ui_hint_gate_manual_start": "手设门限作为起点",
+ "ui_hint_gate_auto_current": "自动门当前值",
  "ui_hint_gate_range": "活动门阈值：-75~-15（留空 = -50）",
  "ui_hint_key_by_macro": "由宏动作接管",
  "ui_hint_macro_key": "键（如 B 或 CTRL+H）",

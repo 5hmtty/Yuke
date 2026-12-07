@@ -211,7 +211,7 @@
  "ui_hint_app_tagline": "Continuous voice-command-to-key tool. Speak a word, press a key.",
  "ui_hint_disclaimer_keys": "Input-mapping tool: follow the target game's terms of service — account risk is yours. Sends standard keyboard events only; no memory reading, no injection.",
  "ui_hint_early_emit": "Fire a multi-syllable command as soon as only one candidate remains, without waiting for the final syllable.",
- "ui_hint_gate_manual_start": "manual gate is the starting point",
+ "ui_hint_gate_auto_current": "Auto gate (live)",
  "ui_hint_gate_range": "Activation gate: -75 to -15 (blank = -50)",
  "ui_hint_key_by_macro": "Handled by the macro",
  "ui_hint_macro_key": "key (e.g. B or CTRL+H)",

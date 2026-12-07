@@ -993,34 +993,45 @@ impl ViqApp {
                         ui.end_row();
                         ui.label(t(k::UI_LBL_GATE));
                         ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.act_gate_buf)
-                                    .desired_width(160.0),
-                            );
-                            let entered =
-                                resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if entered {
-                                let text = self.act_gate_buf.trim().to_string();
-                                let parsed = if text.is_empty() {
-                                    Ok(-50.0)
-                                } else {
-                                    text.parse::<f64>()
-                                };
-                                match parsed {
-                                    Ok(v) if (-75.0..=-15.0).contains(&v) => {
-                                        self.settings.act_gate_db = v;
-                                        self.act_gate_buf = format!("{}", v);
-                                        self.persist_settings();
-                                        self.apply_live_tuning(crate::udkws_v2::EngineOverrides {
-                                            act_db: Some(v),
-                                            ..Default::default()
-                                        });
-                                        self.status = crate::tfmt!(k::MSG_GATE_APPLIED, v);
-                                    }
-                                    _ => {
-                                        self.act_gate_buf =
-                                            format!("{}", self.settings.act_gate_db);
-                                        self.status = t(k::UI_HINT_GATE_RANGE);
+                            if self.settings.act_gate_auto {
+                                let mut shown = format!("{:.1}", self.current_gate());
+                                let _ = ui.add_enabled(
+                                    false,
+                                    egui::TextEdit::singleline(&mut shown).desired_width(160.0),
+                                );
+                                ui.weak(t(k::UI_HINT_GATE_AUTO_CURRENT));
+                            } else {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.act_gate_buf)
+                                        .desired_width(160.0),
+                                );
+                                let entered = resp.lost_focus()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if entered {
+                                    let text = self.act_gate_buf.trim().to_string();
+                                    let parsed = if text.is_empty() {
+                                        Ok(-50.0)
+                                    } else {
+                                        text.parse::<f64>()
+                                    };
+                                    match parsed {
+                                        Ok(v) if (-75.0..=-15.0).contains(&v) => {
+                                            self.settings.act_gate_db = v;
+                                            self.act_gate_buf = format!("{}", v);
+                                            self.persist_settings();
+                                            self.apply_live_tuning(
+                                                crate::udkws_v2::EngineOverrides {
+                                                    act_db: Some(v),
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            self.status = crate::tfmt!(k::MSG_GATE_APPLIED, v);
+                                        }
+                                        _ => {
+                                            self.act_gate_buf =
+                                                format!("{}", self.settings.act_gate_db);
+                                            self.status = t(k::UI_HINT_GATE_RANGE);
+                                        }
                                     }
                                 }
                             }
@@ -1032,9 +1043,16 @@ impl ViqApp {
                             let mut auto = self.settings.act_gate_auto;
                             if ui.checkbox(&mut auto, "").changed() {
                                 self.settings.act_gate_auto = auto;
+                                if !auto {
+                                    self.act_gate_buf =
+                                        format!("{}", self.settings.act_gate_db);
+                                }
                                 self.persist_settings();
                                 self.apply_live_tuning(crate::udkws_v2::EngineOverrides {
                                     auto_gate: Some(auto),
+                                    // Turning auto off must return to the manual value instead of
+                                    // keeping the last auto-adjusted one.
+                                    act_db: (!auto).then_some(self.settings.act_gate_db),
                                     ..Default::default()
                                 });
                                 self.status = if self.ctx.is_some() {
@@ -1042,9 +1060,6 @@ impl ViqApp {
                                 } else {
                                     t(k::MSG_SAVED_NEXT_START)
                                 };
-                            }
-                            if auto {
-                                ui.weak(t(k::UI_HINT_GATE_MANUAL_START));
                             }
                         });
                         ui.end_row();

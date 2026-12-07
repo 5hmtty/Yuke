@@ -189,6 +189,36 @@ fn engine_overrides_apply_and_clamp() {
     assert_eq!(q.act_db, base_gate);
 }
 
+/// Runtime auto-gate toggle: on starts from the conservative floor (and may jump on the next tick);
+/// off returns to the manual value instead of keeping whatever the auto gate last chose.
+#[test]
+fn auto_gate_toggle_resets_gate() {
+    let mut eng = live_golden_engine(1, 3);
+    eng.p.act_db = -50.0;
+    eng.nuc.as_mut().unwrap().p.act_db = -50.0;
+    eng.auto_adjusted = true;
+    eng.apply_live_tuning(&EngineOverrides {
+        auto_gate: Some(true),
+        ..Default::default()
+    });
+    assert!(eng.auto_gate_on);
+    assert_eq!(eng.p.act_db, crate::auto_gate::START_GATE);
+    assert_eq!(
+        eng.nuc.as_ref().unwrap().p.act_db,
+        crate::auto_gate::START_GATE
+    );
+    assert!(!eng.auto_adjusted, "the next tick may take the aggressive path");
+
+    eng.apply_live_tuning(&EngineOverrides {
+        auto_gate: Some(false),
+        act_db: Some(-50.0),
+        ..Default::default()
+    });
+    assert!(!eng.auto_gate_on);
+    assert_eq!(eng.p.act_db, -50.0);
+    assert_eq!(eng.nuc.as_ref().unwrap().p.act_db, -50.0);
+}
+
 // -- Unit tests for the nucleus-counting pure functions (synthetic envelopes with known counts) --
 
 // -- Live causal counting (LiveCounter fed frame by frame vs full count_nuclei) --

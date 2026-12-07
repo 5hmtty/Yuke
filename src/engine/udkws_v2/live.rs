@@ -27,6 +27,7 @@ impl Engine {
             NucleiMode::Offline(_) => return,
         };
         let act = &self.front.act_frames; // Disjoint field borrow with respect to nuc
+        live.sync_last_act(act, self.front.act_base);
         if final_flush {
             nuc.st8.finish();
         }
@@ -258,10 +259,14 @@ impl RowLaneState {
 pub(super) struct LiveNuclei {
     pub(super) sos: SosForward,
     pub(super) acc: f32,
+    pub(super) acc_raw: f32,
     pub(super) acc_n: usize,
-    pub(super) env: Vec<f64>, // Raw dB envelope ring; absolute frame numbers start at env_base (10 ms grid, same as act_frames)
+    pub(super) env: Vec<f64>, // 300-900 Hz dB envelope ring; absolute frame numbers start at env_base (10 ms grid, same as act_frames)
+    pub(super) raw_env: Vec<f64>, // Full-band 10 ms dB envelope ring, same frame numbers as env
     pub(super) env_base: usize,
     pub(super) last_act_frame: usize,
+    /// Absolute frame cursor for syncing `last_act_frame` from the gated front-end activity.
+    last_act_scan: usize,
     pub(super) noise_floor: Option<f64>,
     pub(super) st8_seen: usize, // Rows already pushed through plateau handling (= the st8.rows consumption cursor)
     floor_q: Vec<Option<f64>>,  // [cmd] incremental floor state
@@ -279,7 +284,17 @@ pub(super) struct LiveNuclei {
     diag: Vec<(usize, usize, usize, f64)>, // (peak frame, emit frame, cmd_idx, cos)
     routes: Vec<Route>,
     pub(super) hold: HoldState,
+    /// Raw-envelope frames from high-confidence accepted hits; drives the speech-relative gate.
+    speech_q: RollingQuantile,
+    speech_hits: usize,
 }
+
+/// Recent speech frames kept for the speech-relative gate (about 60 s of speech, not wall time).
+const SPEECH_REF_WINDOW_FRAMES: usize = 6000;
+/// Only hits at least this far above min_conf seed the speech reference.
+const SPEECH_REF_SCORE_MARGIN: f64 = 0.05;
+/// The speech reference must see at least this many hits before it can raise the gate.
+const SPEECH_REF_MIN_HITS: usize = 2;
 
 pub(super) struct LiveBurst {
     pub(super) counter: LiveCounter,
@@ -294,10 +309,13 @@ impl LiveNuclei {
         LiveNuclei {
             sos: SosForward::new(),
             acc: 0.0,
+            acc_raw: 0.0,
             acc_n: 0,
             env: Vec::new(),
+            raw_env: Vec::new(),
             env_base: 0,
             last_act_frame: 0,
+            last_act_scan: 0,
             noise_floor: None,
             st8_seen: 0,
             floor_q: vec![None; n_cmds],
@@ -313,12 +331,51 @@ impl LiveNuclei {
             diag: Vec::new(),
             routes: vec![Route::Nuclei; n_cmds],
             hold: HoldState::new(n_cmds),
+            speech_q: RollingQuantile::new(SPEECH_REF_WINDOW_FRAMES),
+            speech_hits: 0,
         }
     }
 
     pub(super) fn set_routes(&mut self, routes: &[Route]) {
         self.routes = routes.to_vec();
         self.hold.reset();
+    }
+
+    /// Sync the last active frame from the gated front-end activity, the same source burst opening uses.
+    pub(super) fn sync_last_act(&mut self, act: &[bool], act_base: usize) {
+        let end = act_base + act.len();
+        let start = self.last_act_scan.max(act_base);
+        for f in start..end {
+            if act.get(f - act_base).copied().unwrap_or(false) {
+                self.last_act_frame = f;
+            }
+        }
+        self.last_act_scan = end;
+    }
+
+    /// Speech reference from recent high-confidence accepted hits (raw P95), once enough hits exist.
+    pub(super) fn speech_ref(&self) -> Option<f64> {
+        (self.speech_hits >= SPEECH_REF_MIN_HITS).then(|| self.speech_q.percentile(95.0))
+    }
+
+    fn feed_speech_ref(&mut self, start_sec: f32, score: f64, min_conf: f64) {
+        if score < min_conf + SPEECH_REF_SCORE_MARGIN {
+            return;
+        }
+        if self.raw_env.is_empty() {
+            return;
+        }
+        let n = (start_sec as f64 * 12.5).round() as usize;
+        let pf = n * 8 + 4;
+        let lo = pf.saturating_sub(4).max(self.env_base);
+        let hi = (pf + 4).min(self.env_base + self.raw_env.len() - 1);
+        if lo > hi {
+            return;
+        }
+        for &x in &self.raw_env[lo - self.env_base..=hi - self.env_base] {
+            self.speech_q.push(x);
+        }
+        self.speech_hits += 1;
     }
 
     /// Phase 1: newly available plateau rows -> curves / gating / floor / mask -> single-command runs -> burst opening;
@@ -630,7 +687,10 @@ impl LiveNuclei {
             start_sec: start,
             end_sec: end,
         };
-        emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf);
+        let emitted = emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf);
+        if emitted {
+            self.feed_speech_ref(start, score, inp.p.min_conf);
+        }
         self.row_lane.seg_start = hit.end_idx + 1;
         self.multi.consumed_until_pf = self.multi.consumed_until_pf.max(peak_frame);
         while self.multi.seg_start < self.multi.obs.len()
@@ -1002,7 +1062,9 @@ impl LiveNuclei {
             start_sec: start,
             end_sec: end,
         };
-        emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf);
+        if emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf) {
+            self.feed_speech_ref(start, score, inp.p.min_conf);
+        }
         if inp.p.row_dtw {
             self.row_lane.advance_past_time(end);
         }
@@ -1024,7 +1086,9 @@ impl LiveNuclei {
             start_sec: h.start,
             end_sec: h.end,
         };
-        emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf);
+        if emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf) {
+            self.feed_speech_ref(h.start, h.score, inp.p.min_conf);
+        }
         if inp.p.row_dtw {
             // The single won the hold: a row stream still tracking the same segment would emit the
             // longer command a moment later, so consume that segment instead of leaving it alive.
@@ -1665,5 +1729,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn last_active_syncs_from_gated_activity() {
+        let mut live = LiveNuclei::new(1);
+        live.sync_last_act(&[false, true, false, true], 10);
+        assert_eq!(live.last_act_frame, 13);
+        live.sync_last_act(&[false, true], 14);
+        assert_eq!(live.last_act_frame, 15);
+    }
 
+    #[test]
+    fn speech_ref_needs_two_high_confidence_hits() {
+        let mut live = LiveNuclei::new(1);
+        live.raw_env = vec![-20.0; 32];
+        live.feed_speech_ref(0.0, 0.8, 0.6);
+        assert!(
+            live.speech_ref().is_none(),
+            "one hit must not enable the speech branch"
+        );
+        live.feed_speech_ref(0.0, 0.8, 0.6);
+        assert_eq!(
+            live.speech_ref(),
+            Some(-20.0),
+            "two hits expose the raw P95"
+        );
+    }
+
+    #[test]
+    fn speech_ref_ignores_low_confidence_hits() {
+        let mut live = LiveNuclei::new(1);
+        live.raw_env = vec![-20.0; 32];
+        live.feed_speech_ref(0.0, 0.60, 0.6);
+        assert_eq!(live.speech_hits, 0);
+    }
 }

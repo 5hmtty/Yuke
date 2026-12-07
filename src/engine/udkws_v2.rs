@@ -32,7 +32,7 @@ mod types;
 use align::St8Accum;
 use front::FrontEnd;
 use identity::Accepted;
-use kernels::{act_gate_step, round_half_even};
+use kernels::round_half_even;
 use live::LiveNuclei;
 /// Template marker I/O (re-exported: `main`/`ui` call the generation entry points, `nuclei_cache` and
 /// `proto_meta` the atomic writer).
@@ -552,6 +552,15 @@ impl Engine {
         let cmds = construct::select_commands(&marker, cmd_names)?;
         let mut p = EngineParams::default();
         ov.apply_to(&mut p);
+        let auto_gate_on = ov.auto_gate.unwrap_or_else(|| {
+            std::env::var("VIQ_ACT_GATE_AUTO")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+        });
+        if auto_gate_on {
+            // Auto mode starts at its conservative floor; the first tick adjusts from there.
+            p.act_db = crate::auto_gate::START_GATE;
+        }
         let nuc = construct::build_nuclei_state(&mut enc, model_dir, &cmds, &p)?;
         eprintln!(
             "[engine] engine enabled: encoder={} out_dim={} K={} min_conf={} refr={}s gate>={} commands {:?}",
@@ -566,11 +575,6 @@ impl Engine {
             p.act_db,
             cmds
         );
-        let auto_gate_on = ov.auto_gate.unwrap_or_else(|| {
-            std::env::var("VIQ_ACT_GATE_AUTO")
-                .map(|v| v == "1")
-                .unwrap_or(false)
-        });
         Ok(Engine {
             enc,
             p,
@@ -607,6 +611,14 @@ impl Engine {
             }
         }
         if let Some(b) = ov.auto_gate {
+            if b && !self.auto_gate_on {
+                // Toggling auto on mirrors a fresh start: conservative floor, and the next tick may jump.
+                self.p.act_db = crate::auto_gate::START_GATE;
+                if let Some(nuc) = self.nuc.as_mut() {
+                    nuc.p.act_db = crate::auto_gate::START_GATE;
+                }
+                self.auto_adjusted = false;
+            }
             self.auto_gate_on = b;
         }
     }
@@ -746,20 +758,19 @@ impl Engine {
         for &s in samples {
             let y = live.sos.push(s as f64) as f32;
             live.acc += y * y;
+            live.acc_raw += s * s;
             live.acc_n += 1;
             if live.acc_n != 160 {
                 continue;
             }
             let rms = (live.acc / 160.0f32).sqrt() + 1e-9;
             let db = 20.0 * (rms as f64).log10();
+            let raw_rms = (live.acc_raw / 160.0f32).sqrt() + 1e-9;
+            let raw_db = 20.0 * (raw_rms as f64).log10();
             live.env.push(db);
-            let f = live.env_base + live.env.len() - 1;
-            let gate = act_gate_step(&mut live.noise_floor, db, &self.p);
-            let active = db > gate;
-            if active {
-                live.last_act_frame = f;
-            }
+            live.raw_env.push(raw_db);
             live.acc = 0.0;
+            live.acc_raw = 0.0;
             live.acc_n = 0;
             // Ring trimming: only the part the counter has consumed is trimmed
             // (keeping 4 frames of smoothing lookback), capped at ~32 s.
@@ -773,6 +784,7 @@ impl Engine {
                 let drop = drop.min(consumed.saturating_sub(live.env_base + 4));
                 if drop > 0 {
                     live.env.drain(..drop);
+                    live.raw_env.drain(..drop);
                     live.env_base += drop;
                 }
             }
@@ -786,13 +798,14 @@ impl Engine {
         }
         self.auto_next_frame = end + crate::auto_gate::CHUNK;
         let aggressive = !self.auto_adjusted;
-        let tail_len = live.env.len().min(crate::auto_gate::LOOKBACK_MAX);
-        let tail = &live.env[live.env.len() - tail_len..];
-        let d = crate::auto_gate::tick(tail, self.p.act_db, aggressive);
+        let tail_len = live.raw_env.len().min(crate::auto_gate::LOOKBACK_MAX);
+        let tail = &live.raw_env[live.raw_env.len() - tail_len..];
+        let speech_ref = live.speech_ref();
+        let d = crate::auto_gate::tick(tail, self.p.act_db, aggressive, speech_ref);
         if debug_log_on() {
             eprintln!(
-                "[auto-gate] end={end} gate={:.1} -> {:?} nf={:?} reason={}",
-                self.p.act_db, d.new_gate, d.nf_est, d.reason
+                "[auto-gate] end={end} gate={:.1} -> {:?} nf={:?} speech={:?} reason={}",
+                self.p.act_db, d.new_gate, d.nf_est, speech_ref, d.reason
             );
         }
         if let Some(g) = d.new_gate {
