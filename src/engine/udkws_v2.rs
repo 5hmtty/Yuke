@@ -798,9 +798,10 @@ impl Engine {
         }
         self.auto_next_frame = end + crate::auto_gate::CHUNK;
         let aggressive = !self.auto_adjusted;
+        // Age the speech reference before the raw-envelope tail is borrowed.
+        let speech_ref = live.speech_ref(end);
         let tail_len = live.raw_env.len().min(crate::auto_gate::LOOKBACK_MAX);
         let tail = &live.raw_env[live.raw_env.len() - tail_len..];
-        let speech_ref = live.speech_ref();
         let d = crate::auto_gate::tick(tail, self.p.act_db, aggressive, speech_ref);
         if debug_log_on() {
             eprintln!(

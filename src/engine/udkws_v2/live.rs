@@ -10,7 +10,9 @@ use super::identity::{
     judge_multi_close, judge_multi_close_with_lane, judge_multi_longer, judge_multi_with_lane,
     judge_rows, max_position_cos, pooled_cos, row_hopeless, window_embedding,
 };
-use super::kernels::{burst_start_causal, l2_normalize, median_of, round_half_even};
+use super::kernels::{
+    burst_start_causal, l2_normalize, median_of, percentile_sorted, round_half_even,
+};
 use super::types::Route;
 use super::{
     Engine, INVALID, NucleiMode, NucleiParams, NucleiTemplates, diag_ident_on, nuclei_diag_on,
@@ -284,13 +286,19 @@ pub(super) struct LiveNuclei {
     diag: Vec<(usize, usize, usize, f64)>, // (peak frame, emit frame, cmd_idx, cos)
     routes: Vec<Route>,
     pub(super) hold: HoldState,
-    /// Raw-envelope frames from high-confidence accepted hits; drives the speech-relative gate.
-    speech_q: RollingQuantile,
-    speech_hits: usize,
+    /// Raw-envelope frames from high-confidence accepted hits as `(absolute frame, dB)`; drives the
+    /// speech-relative gate. Aged out by wall time, not by hit count: a count-only window would keep
+    /// one loud session's reference for hours at a low hit rate.
+    speech_q: std::collections::VecDeque<(usize, f64)>,
+    /// Absolute frames of the hits that seeded `speech_q` (one entry per hit, aged out alongside it).
+    speech_hits: std::collections::VecDeque<usize>,
 }
 
-/// Recent speech frames kept for the speech-relative gate (about 60 s of speech, not wall time).
-const SPEECH_REF_WINDOW_FRAMES: usize = 6000;
+/// Wall-time age limit for the speech reference (10 ms frames): 5 min. A hit older than this stops
+/// contributing, so a single loud session cannot pin the gate high indefinitely.
+const SPEECH_REF_MAX_AGE_FRAMES: usize = 30_000;
+/// Hard cap on retained speech frames, independent of age (bounds memory for very dense speech).
+const SPEECH_REF_MAX_FRAMES: usize = 6000;
 /// Only hits at least this far above min_conf seed the speech reference.
 const SPEECH_REF_SCORE_MARGIN: f64 = 0.05;
 /// The speech reference must see at least this many hits before it can raise the gate.
@@ -331,8 +339,8 @@ impl LiveNuclei {
             diag: Vec::new(),
             routes: vec![Route::Nuclei; n_cmds],
             hold: HoldState::new(n_cmds),
-            speech_q: RollingQuantile::new(SPEECH_REF_WINDOW_FRAMES),
-            speech_hits: 0,
+            speech_q: std::collections::VecDeque::new(),
+            speech_hits: std::collections::VecDeque::new(),
         }
     }
 
@@ -354,28 +362,59 @@ impl LiveNuclei {
     }
 
     /// Speech reference from recent high-confidence accepted hits (raw P95), once enough hits exist.
-    pub(super) fn speech_ref(&self) -> Option<f64> {
-        (self.speech_hits >= SPEECH_REF_MIN_HITS).then(|| self.speech_q.percentile(95.0))
+    /// `now` is the current absolute 10 ms frame; hits older than [`SPEECH_REF_MAX_AGE_FRAMES`] are
+    /// dropped first, so the reference decays back to the noise-floor branch when the user goes quiet.
+    pub(super) fn speech_ref(&mut self, now: usize) -> Option<f64> {
+        self.age_speech_ref(now);
+        (self.speech_hits.len() >= SPEECH_REF_MIN_HITS).then(|| {
+            let mut sorted: Vec<f64> = self.speech_q.iter().map(|e| e.1).collect();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            percentile_sorted(&sorted, 95.0)
+        })
     }
 
-    fn feed_speech_ref(&mut self, start_sec: f32, score: f64, min_conf: f64) {
+    /// Drop speech-reference frames and hits that fell outside the age window or the frame cap.
+    /// Entries are appended in frame order, so the expired prefix is always at the front.
+    fn age_speech_ref(&mut self, now: usize) {
+        while let Some(&(f, _)) = self.speech_q.front() {
+            if now.saturating_sub(f) > SPEECH_REF_MAX_AGE_FRAMES {
+                self.speech_q.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(&f) = self.speech_hits.front() {
+            if now.saturating_sub(f) > SPEECH_REF_MAX_AGE_FRAMES {
+                self.speech_hits.pop_front();
+            } else {
+                break;
+            }
+        }
+        while self.speech_q.len() > SPEECH_REF_MAX_FRAMES {
+            self.speech_q.pop_front();
+        }
+    }
+
+    /// Seed the speech reference with the 80 ms of raw envelope around an accepted hit's first
+    /// nucleus. `peak_frame` is that nucleus' 10 ms frame, taken directly from the observation
+    /// rather than re-derived from `start_sec` (whose `-0.04` offset would silently shift the span
+    /// if it ever changed).
+    fn feed_speech_ref(&mut self, peak_frame: usize, score: f64, min_conf: f64) {
         if score < min_conf + SPEECH_REF_SCORE_MARGIN {
             return;
         }
         if self.raw_env.is_empty() {
             return;
         }
-        let n = (start_sec as f64 * 12.5).round() as usize;
-        let pf = n * 8 + 4;
-        let lo = pf.saturating_sub(4).max(self.env_base);
-        let hi = (pf + 4).min(self.env_base + self.raw_env.len() - 1);
+        let lo = peak_frame.saturating_sub(4).max(self.env_base);
+        let hi = (peak_frame + 4).min(self.env_base + self.raw_env.len() - 1);
         if lo > hi {
             return;
         }
-        for &x in &self.raw_env[lo - self.env_base..=hi - self.env_base] {
-            self.speech_q.push(x);
+        for (f, &x) in (lo..=hi).zip(&self.raw_env[lo - self.env_base..=hi - self.env_base]) {
+            self.speech_q.push_back((f, x));
         }
-        self.speech_hits += 1;
+        self.speech_hits.push_back(peak_frame);
     }
 
     /// Phase 1: newly available plateau rows -> curves / gating / floor / mask -> single-command runs -> burst opening;
@@ -668,6 +707,7 @@ impl LiveNuclei {
         let o1 = &self.row_lane.obs[hit.end_idx];
         let (g0, g1) = (o0.g, o1.g);
         let (start, end, peak_frame, score) = (o0.start, o1.end, o1.pf, hit.score);
+        let first_pf = o0.pf;
         if nuclei_diag_on() {
             eprintln!(
                 "[nlive-rdtw] {} rows {}-{} ({:.2}-{:.2}s) diag={} score={:.4}",
@@ -689,7 +729,7 @@ impl LiveNuclei {
         };
         let emitted = emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf);
         if emitted {
-            self.feed_speech_ref(start, score, inp.p.min_conf);
+            self.feed_speech_ref(first_pf, score, inp.p.min_conf);
         }
         self.row_lane.seg_start = hit.end_idx + 1;
         self.multi.consumed_until_pf = self.multi.consumed_until_pf.max(peak_frame);
@@ -1045,6 +1085,7 @@ impl LiveNuclei {
         let o1 = &self.multi.obs[hit.end_idx];
         let anchor = &self.multi.obs[hit.match_idx];
         let (start, end, score, peak_frame) = (o0.start, o1.end, hit.score, anchor.pf);
+        let first_pf = o0.pf;
         if nuclei_diag_on() {
             eprintln!(
                 "[nlive-multi] {} start={:.2}s anchor={:.2}s k={} score={:.4}",
@@ -1063,7 +1104,7 @@ impl LiveNuclei {
             end_sec: end,
         };
         if emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf) {
-            self.feed_speech_ref(start, score, inp.p.min_conf);
+            self.feed_speech_ref(first_pf, score, inp.p.min_conf);
         }
         if inp.p.row_dtw {
             self.row_lane.advance_past_time(end);
@@ -1087,7 +1128,7 @@ impl LiveNuclei {
             end_sec: h.end,
         };
         if emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf) {
-            self.feed_speech_ref(h.start, h.score, inp.p.min_conf);
+            self.feed_speech_ref(h.pf, h.score, inp.p.min_conf);
         }
         if inp.p.row_dtw {
             // The single won the hold: a row stream still tracking the same segment would emit the
@@ -1742,14 +1783,14 @@ mod tests {
     fn speech_ref_needs_two_high_confidence_hits() {
         let mut live = LiveNuclei::new(1);
         live.raw_env = vec![-20.0; 32];
-        live.feed_speech_ref(0.0, 0.8, 0.6);
+        live.feed_speech_ref(4, 0.8, 0.6);
         assert!(
-            live.speech_ref().is_none(),
+            live.speech_ref(100).is_none(),
             "one hit must not enable the speech branch"
         );
-        live.feed_speech_ref(0.0, 0.8, 0.6);
+        live.feed_speech_ref(4, 0.8, 0.6);
         assert_eq!(
-            live.speech_ref(),
+            live.speech_ref(100),
             Some(-20.0),
             "two hits expose the raw P95"
         );
@@ -1759,7 +1800,51 @@ mod tests {
     fn speech_ref_ignores_low_confidence_hits() {
         let mut live = LiveNuclei::new(1);
         live.raw_env = vec![-20.0; 32];
-        live.feed_speech_ref(0.0, 0.60, 0.6);
-        assert_eq!(live.speech_hits, 0);
+        live.feed_speech_ref(4, 0.60, 0.6);
+        assert!(live.speech_hits.is_empty());
+    }
+
+    /// A hit must stop contributing once it is older than the age window, otherwise one loud
+    /// session would pin the gate high for as long as the user stays quiet.
+    #[test]
+    fn speech_ref_ages_out_stale_hits() {
+        let mut live = LiveNuclei::new(1);
+        live.raw_env = vec![-20.0; 32];
+        live.feed_speech_ref(4, 0.8, 0.6);
+        live.feed_speech_ref(4, 0.8, 0.6);
+        assert_eq!(live.speech_ref(100), Some(-20.0), "fresh hits still count");
+        // The span covers frames 0..=8, so the newest frame (8) must also be past the window.
+        let expired = 8 + SPEECH_REF_MAX_AGE_FRAMES + 1;
+        assert!(
+            live.speech_ref(expired).is_none(),
+            "hits past the age window must drop the speech branch"
+        );
+        assert!(live.speech_q.is_empty(), "expired frames must be evicted");
+    }
+
+    /// The frame cap bounds memory independently of age (dense speech within the age window).
+    #[test]
+    fn speech_ref_frame_cap_bounds_memory() {
+        let mut live = LiveNuclei::new(1);
+        live.raw_env = vec![-20.0; 32];
+        for _ in 0..(SPEECH_REF_MAX_FRAMES / 9 + 2) {
+            live.feed_speech_ref(4, 0.8, 0.6);
+        }
+        live.speech_ref(100);
+        assert!(
+            live.speech_q.len() <= SPEECH_REF_MAX_FRAMES,
+            "frame cap exceeded: {}",
+            live.speech_q.len()
+        );
+    }
+
+    /// The span must be the 80 ms around the passed frame, not a re-derivation from `start_sec`.
+    #[test]
+    fn speech_ref_span_follows_the_given_frame() {
+        let mut live = LiveNuclei::new(1);
+        live.raw_env = (0..64).map(|i| -60.0 + i as f64).collect();
+        live.feed_speech_ref(20, 0.8, 0.6);
+        let frames: Vec<usize> = live.speech_q.iter().map(|e| e.0).collect();
+        assert_eq!(frames, (16..=24).collect::<Vec<_>>(), "span = frame +-4");
     }
 }
