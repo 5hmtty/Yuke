@@ -1420,6 +1420,8 @@ mod tests {
             refr_pf: 0,
             single_wait: true,
             single_wait_frames: 30,
+            // Nucleus-lane unit test: the row lane has no observations here, so keep it off.
+            row_dtw: false,
             ..NucleiParams::default()
         };
         let act: Vec<bool> = Vec::new();

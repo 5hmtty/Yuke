@@ -80,6 +80,15 @@ fn env_flag(name: &str) -> bool {
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"))
 }
 
+/// On unless the variable is explicitly turned off. Used for lanes that are the default now but
+/// keep an escape hatch for A/B runs.
+fn env_flag_default_on(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| !matches!(v.trim(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
+
 fn min_conf_default() -> f64 {
     std::env::var("VIQ_UDKWS_V2_MINCONF")
         .ok()
@@ -113,7 +122,7 @@ impl Default for EngineParams {
             act_gate_fixed: true,
             single_wait: false,
             early_emit: false,
-            row_dtw: env_flag("VIQ_ROW_DTW"),
+            row_dtw: env_flag_default_on("VIQ_ROW_DTW"),
         }
     }
 }
@@ -1012,7 +1021,7 @@ impl Default for NucleiParams {
             single_wait_frames: 30,
             single_wait: false,
             early_emit: false,
-            row_dtw: false,
+            row_dtw: true,
         }
     }
 }
