@@ -555,6 +555,35 @@ pub(super) fn judge_multi(
         early_emit,
         word_gate,
         1,
+        None,
+        scratch,
+    )
+}
+
+/// Same as `judge_multi`, but only templates marked in `lane` participate. Used to split the
+/// nucleus lane (single-syllable / forced-single commands) from the row lane.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn judge_multi_with_lane(
+    obs: &[NucObs],
+    seg_start: usize,
+    templates: &[CommandTemplate],
+    min_conf: f64,
+    weak_floor: f64,
+    early_emit: bool,
+    word_gate: Option<&WordGate<'_>>,
+    lane: &[bool],
+    scratch: &mut AlignScratch,
+) -> MultiDecision {
+    judge_multi_inner(
+        obs,
+        seg_start,
+        templates,
+        min_conf,
+        weak_floor,
+        early_emit,
+        word_gate,
+        1,
+        Some(lane),
         scratch,
     )
 }
@@ -581,6 +610,7 @@ pub(super) fn judge_multi_longer(
         early_emit,
         word_gate,
         2,
+        None,
         scratch,
     )
 }
@@ -595,6 +625,7 @@ fn judge_multi_inner(
     early_emit: bool,
     word_gate: Option<&WordGate<'_>>,
     min_ref_len: usize,
+    lane: Option<&[bool]>,
     scratch: &mut AlignScratch,
 ) -> MultiDecision {
     if obs.is_empty() || seg_start >= obs.len() {
@@ -606,6 +637,9 @@ fn judge_multi_inner(
     let mut alive = vec![false; templates.len()];
     let mut max_l = 1usize;
     for (ci, t) in templates.iter().enumerate() {
+        if lane.is_some_and(|l| !l[ci]) {
+            continue;
+        }
         for r in 0..command_ref_count(t) {
             let ref_seq = command_ref(t, r);
             if ref_seq.len() < min_ref_len {
@@ -657,11 +691,46 @@ fn judge_multi_inner(
 /// reject the rest.
 pub(super) fn judge_multi_close(
     obs: &[NucObs],
+    seg_start: usize,
+    templates: &[CommandTemplate],
+    min_conf: f64,
+    weak_floor: f64,
+    word_gate: Option<&WordGate<'_>>,
+) -> CloseResult {
+    judge_multi_close_inner(
+        obs, seg_start, templates, min_conf, weak_floor, word_gate, None,
+    )
+}
+
+/// Same as `judge_multi_close`, but only templates marked in `lane` participate.
+pub(super) fn judge_multi_close_with_lane(
+    obs: &[NucObs],
+    seg_start: usize,
+    templates: &[CommandTemplate],
+    min_conf: f64,
+    weak_floor: f64,
+    word_gate: Option<&WordGate<'_>>,
+    lane: &[bool],
+) -> CloseResult {
+    judge_multi_close_inner(
+        obs,
+        seg_start,
+        templates,
+        min_conf,
+        weak_floor,
+        word_gate,
+        Some(lane),
+    )
+}
+
+fn judge_multi_close_inner(
+    obs: &[NucObs],
     mut seg_start: usize,
     templates: &[CommandTemplate],
     min_conf: f64,
     weak_floor: f64,
     word_gate: Option<&WordGate<'_>>,
+    lane: Option<&[bool]>,
 ) -> CloseResult {
     let mut hits = Vec::new();
     let mut rejected = 0u64;
@@ -670,6 +739,9 @@ pub(super) fn judge_multi_close(
         let j = obs.len() - 1;
         let mut cands: Vec<WordHit> = Vec::new();
         for (ci, t) in templates.iter().enumerate() {
+            if lane.is_some_and(|l| !l[ci]) {
+                continue;
+            }
             for r in 0..command_ref_count(t) {
                 let ref_seq = command_ref(t, r);
                 let l = ref_seq.len();
@@ -741,6 +813,9 @@ pub(super) fn judge_multi_close(
         for i in seg_start..obs.len() {
             let mut best_single: Option<(f64, usize)> = None;
             for (ci, t) in templates.iter().enumerate() {
+                if lane.is_some_and(|l| !l[ci]) {
+                    continue;
+                }
                 let score = max_position0_cos(&obs[i].emb, t);
                 if score >= min_conf
                     && best_single.is_none_or(|(best, _)| score > best)
@@ -770,6 +845,391 @@ pub(super) fn judge_multi_close(
         }
     }
     CloseResult { hits, rejected }
+}
+
+// -- Row-stream DTW (multi-syllable lane, design §15) --
+
+/// One 80 ms row observation. `g` is the absolute row index, independent of st8 head trimming.
+#[derive(Debug, Clone)]
+pub(super) struct RowObs {
+    pub(super) g: usize,
+    pub(super) emb: Vec<f32>,
+    pub(super) pf: usize,
+    pub(super) start: f32,
+    pub(super) end: f32,
+}
+
+/// A complete row-stream alignment. Indices are absolute row indices into the observation vector.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RowHit {
+    pub(super) start_idx: usize,
+    pub(super) end_idx: usize,
+    pub(super) cmd: usize,
+    pub(super) score: f64,
+    pub(super) diag: usize,
+    pub(super) phrase_len: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RowDecision {
+    Complete(RowHit),
+    /// The earliest candidate group is ambiguous; consume through this absolute row.
+    Reject(usize),
+    Wait,
+}
+
+/// Prefix rows absorbed before matching starts (covers the burst-start walk-back).
+const ROW_LEAD_CAP: usize = 8;
+/// Weakest-window width on the template axis (about one syllable).
+const ROW_SEG: usize = 3;
+/// Contribution of a skipped template row (design §15.4.3; 0 = skips only lower the mean).
+const ROW_SKIP_COS: f64 = 0.0;
+const FROM_NONE: u8 = 0;
+const FROM_DIAG: u8 = 1;
+const FROM_ABSORB: u8 = 2;
+const FROM_SKIP: u8 = 3;
+const NO_ROW: usize = usize::MAX;
+
+/// One cell of the row DP. `from` serves backtracking only; completion is decided by the forced
+/// final diagonal, so a better absorb/skip arrival can never hide a complete path.
+#[derive(Clone, Copy)]
+struct RCell {
+    sum: f64,
+    min_cos: f64,
+    diag: usize,
+    from: u8,
+    first_diag: usize,
+}
+
+#[derive(Default)]
+pub(super) struct RowScratch {
+    cells: Vec<Option<RCell>>,
+    vals: Vec<f64>,
+}
+
+fn row_band(m: usize) -> usize {
+    (m / 4).max(2)
+}
+
+fn row_min_diag(m: usize) -> usize {
+    ((m as f64 * 0.6).ceil() as usize).max(2)
+}
+
+/// True when the remaining segment is longer than any completion could still start from within
+/// the prefix budget; the caller can drop the earliest row and re-anchor.
+pub(super) fn row_hopeless(seg_len: usize, max_m: usize) -> bool {
+    max_m > 0 && seg_len > ROW_LEAD_CAP + max_m + row_band(max_m)
+}
+
+/// The band is relative to the first diagonal step, not to (0,0): prefix absorption moves the
+/// start and must not eat the whole budget.
+fn in_row_band(i: usize, k: usize, first_diag: usize, band: usize) -> bool {
+    if first_diag == NO_ROW {
+        return true;
+    }
+    (i - first_diag).abs_diff(k) <= band
+}
+
+fn better_rcell(a: Option<RCell>, b: RCell) -> RCell {
+    let Some(a) = a else { return b };
+    if b.sum > a.sum + 1e-12 {
+        return b;
+    }
+    if (b.sum - a.sum).abs() > 1e-12 {
+        return a;
+    }
+    if b.min_cos > a.min_cos + 1e-12 {
+        return b;
+    }
+    if (b.min_cos - a.min_cos).abs() > 1e-12 {
+        return a;
+    }
+    let (a_diag, b_diag) = (a.from == FROM_DIAG, b.from == FROM_DIAG);
+    if a_diag != b_diag {
+        return if b_diag { b } else { a };
+    }
+    if b.first_diag < a.first_diag {
+        b
+    } else {
+        a
+    }
+}
+
+fn better_row_hit(a: Option<RowHit>, b: RowHit) -> RowHit {
+    let Some(a) = a else { return b };
+    if b.start_idx != a.start_idx {
+        return if b.start_idx < a.start_idx { b } else { a };
+    }
+    if b.phrase_len != a.phrase_len {
+        return if b.phrase_len < a.phrase_len { b } else { a };
+    }
+    if (b.score - a.score).abs() > 1e-12 {
+        return if b.score > a.score { b } else { a };
+    }
+    if b.end_idx != a.end_idx {
+        return if b.end_idx < a.end_idx { b } else { a };
+    }
+    if b.cmd < a.cmd {
+        b
+    } else {
+        a
+    }
+}
+
+/// Weakest `ROW_SEG` consecutive template positions along the completion path. Skipped positions
+/// enter the window as `ROW_SKIP_COS`, so skipping the discriminating syllable cannot hide it.
+#[allow(clippy::too_many_arguments)]
+fn row_path_min_seg(
+    obs: &[RowObs],
+    start: usize,
+    mut i: usize,
+    mut k: usize,
+    final_cos: f64,
+    tpl: &[Vec<f32>],
+    cells: &[Option<RCell>],
+    w: usize,
+    vals: &mut Vec<f64>,
+) -> f64 {
+    let m = tpl.len();
+    vals.clear();
+    vals.resize(m, ROW_SKIP_COS);
+    vals[m - 1] = final_cos;
+    while k > 0 {
+        let Some(c) = cells[i * w + k] else { break };
+        match c.from {
+            FROM_DIAG => {
+                i -= 1;
+                k -= 1;
+                vals[k] = cosine_f32(&obs[start + i].emb, &tpl[k]);
+            }
+            FROM_SKIP => {
+                k -= 1;
+                vals[k] = ROW_SKIP_COS;
+            }
+            FROM_ABSORB => i -= 1,
+            _ => break,
+        }
+    }
+    let seg = ROW_SEG.min(m).max(1);
+    let mut minseg = f64::INFINITY;
+    for s in 0..=m - seg {
+        let mean = vals[s..s + seg].iter().sum::<f64>() / seg as f64;
+        minseg = minseg.min(mean);
+    }
+    if minseg.is_finite() {
+        minseg
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+/// Best complete alignment of `obs[start..]` against one reference row sequence. Completion is
+/// scanned over every consumed row `i` and requires a diagonal step into the last template row;
+/// trailing silence therefore neither blocks nor enters the span. Returns absolute row indices.
+#[allow(clippy::too_many_arguments)]
+fn row_align(
+    obs: &[RowObs],
+    start: usize,
+    tpl: &[Vec<f32>],
+    cmd: usize,
+    phrase_len: usize,
+    min_conf: f64,
+    seg_floor: f64,
+    scratch: &mut RowScratch,
+) -> Option<RowHit> {
+    let m = tpl.len();
+    let n = obs.len().saturating_sub(start);
+    if m < 2 || n == 0 {
+        return None;
+    }
+    let band = row_band(m);
+    let lead = ROW_LEAD_CAP.min(n);
+    let w = m + 1;
+    scratch.cells.clear();
+    scratch.cells.resize((n + 1) * w, None);
+    for i in 0..=lead {
+        scratch.cells[i * w] = Some(RCell {
+            sum: 0.0,
+            min_cos: f64::INFINITY,
+            diag: 0,
+            from: FROM_NONE,
+            first_diag: NO_ROW,
+        });
+    }
+    for i in 1..=n {
+        let emb = &obs[start + i - 1].emb;
+        for k in 1..=m {
+            let mut best: Option<RCell> = None;
+            if let Some(p) = scratch.cells[(i - 1) * w + (k - 1)] {
+                let fd = if p.first_diag == NO_ROW {
+                    i - 1
+                } else {
+                    p.first_diag
+                };
+                if in_row_band(i, k, fd, band) {
+                    let c = cosine_f32(emb, &tpl[k - 1]);
+                    best = Some(better_rcell(
+                        best,
+                        RCell {
+                            sum: p.sum + c - ROW_SKIP_COS,
+                            min_cos: p.min_cos.min(c),
+                            diag: p.diag + 1,
+                            from: FROM_DIAG,
+                            first_diag: fd,
+                        },
+                    ));
+                }
+            }
+            if let Some(p) = scratch.cells[(i - 1) * w + k] {
+                // Before the first diagonal the only allowed movement is the lead_cap column,
+                // otherwise a k >= 1 skip would grant an unbounded prefix for free.
+                if p.first_diag != NO_ROW && in_row_band(i, k, p.first_diag, band) {
+                    best = Some(better_rcell(
+                        best,
+                        RCell {
+                            from: FROM_ABSORB,
+                            ..p
+                        },
+                    ));
+                }
+            }
+            if let Some(p) = scratch.cells[i * w + (k - 1)] {
+                if in_row_band(i, k, p.first_diag, band) {
+                    best = Some(better_rcell(
+                        best,
+                        RCell {
+                            from: FROM_SKIP,
+                            ..p
+                        },
+                    ));
+                }
+            }
+            scratch.cells[i * w + k] = best;
+        }
+    }
+    let min_diag = row_min_diag(m);
+    let RowScratch { cells, vals } = scratch;
+    let mut best_hit: Option<RowHit> = None;
+    for i in 1..=n {
+        let Some(p) = cells[(i - 1) * w + (m - 1)] else {
+            continue;
+        };
+        let fd = if p.first_diag == NO_ROW {
+            i - 1
+        } else {
+            p.first_diag
+        };
+        if !in_row_band(i, m, fd, band) {
+            continue;
+        }
+        let c = cosine_f32(&obs[start + i - 1].emb, &tpl[m - 1]);
+        let sum = p.sum + c - ROW_SKIP_COS;
+        let diag = p.diag + 1;
+        if diag < min_diag {
+            continue;
+        }
+        let mean = (sum + ROW_SKIP_COS * m as f64) / m as f64;
+        if mean < min_conf {
+            continue;
+        }
+        let min_seg = row_path_min_seg(obs, start, i - 1, m - 1, c, tpl, cells, w, vals);
+        if min_seg < seg_floor {
+            continue;
+        }
+        best_hit = Some(better_row_hit(
+            best_hit,
+            RowHit {
+                start_idx: start + fd,
+                end_idx: start + i - 1,
+                cmd,
+                score: mean,
+                diag,
+                phrase_len,
+            },
+        ));
+    }
+    best_hit
+}
+
+/// Whole-word cosine over the aligned row span (the same-start margin input for `judge_rows`).
+fn row_gate_cos(obs: &[RowObs], first: usize, last: usize, t: &CommandTemplate) -> Option<f64> {
+    if first > last || last >= obs.len() || t.centroid.is_empty() {
+        return None;
+    }
+    let mut mean = vec![0.0f32; t.centroid.len()];
+    for o in &obs[first..=last] {
+        for (a, b) in mean.iter_mut().zip(o.emb.iter()) {
+            *a += *b;
+        }
+    }
+    l2_normalize(&mut mean);
+    Some(cosine_f32(&mean, &t.centroid))
+}
+
+/// Decide the row lane for the current segment. `lane_b[i]` selects the commands that use rows.
+pub(super) fn judge_rows(
+    obs: &[RowObs],
+    seg_start: usize,
+    templates: &[CommandTemplate],
+    lane_b: &[bool],
+    min_conf: f64,
+    seg_floor: f64,
+    scratch: &mut RowScratch,
+) -> RowDecision {
+    if seg_start >= obs.len() {
+        return RowDecision::Wait;
+    }
+    let mut per_cmd: Vec<Option<RowHit>> = vec![None; templates.len()];
+    for (ci, t) in templates.iter().enumerate() {
+        if !lane_b[ci] {
+            continue;
+        }
+        for r in &t.rows {
+            if let Some(h) = row_align(
+                obs,
+                seg_start,
+                r,
+                ci,
+                t.phrase_len,
+                min_conf,
+                seg_floor,
+                scratch,
+            ) {
+                per_cmd[ci] = Some(better_row_hit(per_cmd[ci], h));
+            }
+        }
+    }
+    let cands: Vec<RowHit> = per_cmd.into_iter().flatten().collect();
+    if cands.is_empty() {
+        return RowDecision::Wait;
+    }
+    let earliest = cands.iter().map(|h| h.start_idx).min().unwrap();
+    let group: Vec<RowHit> = cands
+        .into_iter()
+        .filter(|h| h.start_idx == earliest)
+        .collect();
+    if group.len() >= 2 {
+        let mut gated: Vec<(RowHit, f64)> = group
+            .iter()
+            .filter_map(|h| {
+                row_gate_cos(obs, h.start_idx, h.end_idx, &templates[h.cmd])
+                    .map(|g| (*h, g))
+            })
+            .collect();
+        if gated.len() >= 2 {
+            gated.sort_by(|a, b| b.1.total_cmp(&a.1));
+            if gated[0].1 - gated[1].1 < WHOLE_MARGIN {
+                let consume = group.iter().map(|h| h.end_idx).max().unwrap();
+                return RowDecision::Reject(consume);
+            }
+            return RowDecision::Complete(gated[0].0);
+        }
+    }
+    let best = group
+        .into_iter()
+        .fold(None, |acc, h| Some(better_row_hit(acc, h)))
+        .unwrap();
+    RowDecision::Complete(best)
 }
 
 /// band-DTW (Sakoe-Chiba |i−j| ≤ band) alignment score: mean cosine along the optimal path (per-frame cosine of f32 embeddings,
@@ -1413,6 +1873,9 @@ mod tests {
                     .collect(),
                 n,
             }),
+            rows: vec![],
+            phrase_len: 0,
+            force_single: false,
         }
     }
 
@@ -1428,6 +1891,9 @@ mod tests {
             med_rows: 10.0,
             exp_nuclei: 1,
             seq: None,
+            rows: vec![],
+            phrase_len: 0,
+            force_single: false,
         };
         assert!(
             (max_position_cos(&cs, 0, 1, &single) - pooled_cos(&cs, 0, 1, &single.centroid))
@@ -1442,6 +1908,9 @@ mod tests {
                 recs: vec![vec![vec![1.0, 0.0]], vec![vec![0.0, 1.0]]],
                 n: 1,
             }),
+            rows: vec![],
+            phrase_len: 0,
+            force_single: false,
         };
         // Window row 1 is [0,1], so the second reference position is the winner.
         assert!((max_position_cos(&cs, 1, 2, &multi) - 1.0).abs() < 1e-12);
@@ -1756,6 +2225,9 @@ mod tests {
             med_rows: 10.0,
             exp_nuclei: exp,
             seq,
+            rows: vec![],
+            phrase_len: 0,
+            force_single: false,
         }
     }
 
@@ -1768,5 +2240,140 @@ mod tests {
             diag: false,
             cmds: &[],
         }
+    }
+
+    // -- Row-stream DTW --
+
+    fn row_obs(g: usize, emb: Vec<f32>) -> RowObs {
+        RowObs {
+            g,
+            emb,
+            pf: g * 8 + 4,
+            start: 0.08 * g as f32,
+            end: 0.08 * (g + 1) as f32,
+        }
+    }
+
+    fn row_tpl(m: usize, f: impl Fn(usize) -> Vec<f32>) -> Vec<Vec<f32>> {
+        (0..m).map(f).collect()
+    }
+
+    #[test]
+    fn row_align_completes_a_full_alignment_and_reports_its_span() {
+        let tpl = row_tpl(8, |_| dirv(0));
+        let obs: Vec<RowObs> = (0..8).map(|g| row_obs(g, dirv(0))).collect();
+        let hit = row_align(&obs, 0, &tpl, 0, 2, 0.6, 0.45, &mut RowScratch::default())
+            .expect("a clean eight-row utterance");
+        assert_eq!((hit.start_idx, hit.end_idx), (0, 7));
+        assert!((hit.score - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn row_align_skips_lower_the_mean_below_the_conf_floor() {
+        // 8 observed rows against a 14-row template: six skipped positions must drag 8/14 < 0.6
+        let tpl = row_tpl(14, |_| dirv(0));
+        let obs: Vec<RowObs> = (0..8).map(|g| row_obs(g, dirv(0))).collect();
+        assert!(
+            row_align(&obs, 0, &tpl, 0, 3, 0.6, -1.0, &mut RowScratch::default()).is_none(),
+            "skipped template rows must not be averaged away"
+        );
+    }
+
+    #[test]
+    fn row_align_trailing_silence_neither_blocks_nor_extends_the_span() {
+        let tpl = row_tpl(8, |_| dirv(0));
+        let mut obs: Vec<RowObs> = (0..8).map(|g| row_obs(g, dirv(0))).collect();
+        obs.extend((8..11).map(|g| row_obs(g, dirv(3))));
+        let hit = row_align(&obs, 0, &tpl, 0, 2, 0.6, 0.45, &mut RowScratch::default())
+            .expect("trailing silence must not hide the completion");
+        assert_eq!((hit.start_idx, hit.end_idx), (0, 7), "span stops at the last match");
+        assert!((hit.score - 1.0).abs() < 1e-9, "silence must not enter the mean");
+    }
+
+    #[test]
+    fn row_align_absorbs_leading_noise_within_the_lead_cap() {
+        let tpl = row_tpl(8, |_| dirv(0));
+        let mut obs: Vec<RowObs> = (0..4).map(|g| row_obs(g, dirv(3))).collect();
+        obs.extend((4..12).map(|g| row_obs(g, dirv(0))));
+        let hit = row_align(&obs, 0, &tpl, 0, 2, 0.6, 0.45, &mut RowScratch::default())
+            .expect("four prefix rows are inside the lead budget");
+        assert_eq!((hit.start_idx, hit.end_idx), (4, 11));
+    }
+
+    #[test]
+    fn row_align_rejects_a_start_beyond_the_lead_cap() {
+        let tpl = row_tpl(8, |_| dirv(0));
+        let mut obs: Vec<RowObs> = (0..12).map(|g| row_obs(g, dirv(3))).collect();
+        obs.extend((12..20).map(|g| row_obs(g, dirv(0))));
+        assert!(
+            row_align(&obs, 0, &tpl, 0, 2, 0.6, 0.45, &mut RowScratch::default()).is_none(),
+            "matching must not start after the prefix budget"
+        );
+    }
+
+    #[test]
+    fn row_align_min_seg_sees_skipped_discriminating_rows() {
+        // The middle three template rows are dissimilar; skipping them keeps the mean high, but
+        // the weakest window must still reject the completion.
+        let tpl = row_tpl(9, |_| dirv(0));
+        let obs: Vec<RowObs> = (0..9)
+            .map(|g| row_obs(g, if (3..6).contains(&g) { dirv(3) } else { dirv(0) }))
+            .collect();
+        assert!(
+            row_align(&obs, 0, &tpl, 0, 3, 0.6, 0.45, &mut RowScratch::default()).is_none(),
+            "the weakest window must include skipped positions"
+        );
+        let permissive = row_align(&obs, 0, &tpl, 0, 3, 0.6, -1.0, &mut RowScratch::default())
+            .expect("without the weakest-window floor the mean alone passes");
+        assert!((permissive.score - 6.0 / 9.0).abs() < 1e-9);
+    }
+
+    fn row_tpl_cmd(centroid: Vec<f32>, rows: Vec<Vec<f32>>, phrase_len: usize) -> CommandTemplate {
+        CommandTemplate {
+            centroid,
+            med_rows: 10.0,
+            exp_nuclei: 2,
+            seq: None,
+            rows: vec![rows],
+            phrase_len,
+            force_single: false,
+        }
+    }
+
+    #[test]
+    fn judge_rows_rejects_an_ambiguous_same_start_pair() {
+        let obs: Vec<RowObs> = (0..8).map(|g| row_obs(g, dirv(0))).collect();
+        let templates = vec![
+            row_tpl_cmd(dirv(0), row_tpl(8, |_| dirv(0)), 2),
+            row_tpl_cmd(dirv(0), row_tpl(8, |_| dirv(0)), 2),
+        ];
+        assert!(matches!(
+            judge_rows(&obs, 0, &templates, &[true, true], 0.6, 0.45, &mut RowScratch::default()),
+            RowDecision::Reject(7)
+        ));
+    }
+
+    #[test]
+    fn judge_rows_uses_the_whole_word_margin_to_pick_the_winner() {
+        let obs: Vec<RowObs> = (0..8).map(|g| row_obs(g, dirv(0))).collect();
+        // Both references match locally; the whole-word centroids separate them by a full margin.
+        let templates = vec![
+            row_tpl_cmd(dirv(0), row_tpl(8, |_| dirv(0)), 2),
+            row_tpl_cmd(dirv(3), row_tpl(8, |_| dirv(0)), 2),
+        ];
+        match judge_rows(&obs, 0, &templates, &[true, true], 0.6, 0.45, &mut RowScratch::default()) {
+            RowDecision::Complete(h) => assert_eq!(h.cmd, 0),
+            other => panic!("expected a complete hit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn judge_rows_skips_commands_outside_the_row_lane() {
+        let obs: Vec<RowObs> = (0..8).map(|g| row_obs(g, dirv(0))).collect();
+        let templates = vec![row_tpl_cmd(dirv(0), row_tpl(8, |_| dirv(0)), 2)];
+        assert!(matches!(
+            judge_rows(&obs, 0, &templates, &[false], 0.6, 0.45, &mut RowScratch::default()),
+            RowDecision::Wait
+        ));
     }
 }

@@ -5,11 +5,12 @@ use super::counter::{
 };
 use super::hold::HoldState;
 use super::identity::{
-    Accepted, AlignScratch, CloseResult, MultiDecision, NucObs, command_ref, command_ref_count,
-    cosine_f32, emit_with_refractory, judge_multi, judge_multi_close, judge_multi_longer,
-    max_position_cos, pooled_cos, window_embedding,
+    Accepted, AlignScratch, CloseResult, MultiDecision, NucObs, RowDecision, RowHit, RowObs,
+    RowScratch, command_ref, command_ref_count, cosine_f32, emit_with_refractory, judge_multi,
+    judge_multi_close, judge_multi_close_with_lane, judge_multi_longer, judge_multi_with_lane,
+    judge_rows, max_position_cos, pooled_cos, row_hopeless, window_embedding,
 };
-use super::kernels::{burst_start_causal, median_of, round_half_even};
+use super::kernels::{burst_start_causal, l2_normalize, median_of, round_half_even};
 use super::types::Route;
 use super::{
     Engine, INVALID, NucleiMode, NucleiParams, NucleiTemplates, diag_ident_on, nuclei_diag_on,
@@ -49,6 +50,9 @@ impl Engine {
             rejected: &mut self.rejected,
             refr_until_pf: &mut nuc.refr_until_pf,
         };
+        // Row lane runs first: a completed longer command must be able to clear a held single
+        // before the nucleus lane can release it.
+        live.flush_rows(&inp, &mut sink, final_flush);
         live.judge_identities(&inp, &mut sink, new_nuclei, final_flush);
         // Emit complete multi-syllable words and release held single-syllable hits; on burst
         // close this also runs the fallback.
@@ -202,6 +206,8 @@ struct MultiState {
     /// First nucleus not yet consumed by an emission.
     seg_start: usize,
     held: Option<HeldSingle>,
+    /// Highest 10 ms frame already consumed by the row lane; later nuclei inside it are dropped.
+    consumed_until_pf: usize,
 }
 
 impl MultiState {
@@ -210,6 +216,41 @@ impl MultiState {
         self.obs.clear();
         self.seg_start = 0;
         self.held = None;
+        self.consumed_until_pf = 0;
+    }
+}
+
+/// Multi-syllable row-stream lane (design §15): every 80 ms row of the open burst.
+#[derive(Default)]
+struct RowLaneState {
+    burst_seq: u64,
+    obs: Vec<RowObs>,
+    /// First row not yet consumed by an emission.
+    seg_start: usize,
+    /// Absolute row index the lane starts at (`LiveBurst.a10 / 8`).
+    anchor_g: usize,
+    /// Next absolute row to push into `obs`.
+    pushed_next: usize,
+    /// Observation count at the last evaluation, so an advance without new rows is free.
+    eval_len: usize,
+    scratch: RowScratch,
+}
+
+impl RowLaneState {
+    fn reset(&mut self, burst_seq: u64, anchor_g: usize) {
+        self.burst_seq = burst_seq;
+        self.obs.clear();
+        self.seg_start = 0;
+        self.anchor_g = anchor_g;
+        self.pushed_next = anchor_g;
+        self.eval_len = 0;
+    }
+
+    /// Skip every row that ends at or before `sec` (a nucleus-lane emission consumed it).
+    fn advance_past_time(&mut self, sec: f32) {
+        while self.seg_start < self.obs.len() && self.obs[self.seg_start].end <= sec + 1e-4 {
+            self.seg_start += 1;
+        }
     }
 }
 
@@ -234,6 +275,7 @@ pub(super) struct LiveNuclei {
     pub(super) pending_ident: Vec<PendingNucleus>,
     pub(super) burst_seq: u64, // Opened-burst counter (the grouping id used by pending_ident and multi state)
     multi: MultiState,
+    row_lane: RowLaneState,
     diag: Vec<(usize, usize, usize, f64)>, // (peak frame, emit frame, cmd_idx, cos)
     routes: Vec<Route>,
     pub(super) hold: HoldState,
@@ -267,6 +309,7 @@ impl LiveNuclei {
             pending_ident: Vec::new(),
             burst_seq: 0,
             multi: MultiState::default(),
+            row_lane: RowLaneState::default(),
             diag: Vec::new(),
             routes: vec![Route::Nuclei; n_cmds],
             hold: HoldState::new(n_cmds),
@@ -311,6 +354,9 @@ impl LiveNuclei {
             // Burst opening: any command run reaches the minimum plateau duration (opening lags by one row so short runs never form a burst)
             if self.burst.is_none() {
                 self.try_open_burst(inp, min_rows);
+            }
+            if inp.p.row_dtw {
+                self.sync_rows(inp);
             }
         }
         if final_flush {
@@ -454,6 +500,150 @@ impl LiveNuclei {
             n_nuclei: 0,
             seq: bseq,
         });
+    }
+
+    /// Earliest absolute row the live path still needs: the row lane's anchor while a burst is open
+    /// (or its first unconsumed row). `housekeeping` must not trim past it.
+    pub(super) fn row_keep_row(&self) -> Option<usize> {
+        if self.row_lane.obs.is_empty() {
+            return self.burst.as_ref().map(|b| b.a10 / 8);
+        }
+        let idx = self.row_lane.seg_start.min(self.row_lane.obs.len() - 1);
+        Some(self.row_lane.obs[idx].g)
+    }
+
+    /// Push every newly available 80 ms row of the open burst into the row lane. The lane starts at
+    /// `LiveBurst.a10 / 8` (the stored, watermark-clamped value) and rows before it are not kept.
+    fn sync_rows(&mut self, inp: &LiveInputs<'_>) {
+        let Some((seq, anchor)) = self.burst.as_ref().map(|b| (b.seq, b.a10 / 8)) else {
+            return;
+        };
+        if self.row_lane.burst_seq != seq || self.row_lane.obs.is_empty() {
+            self.row_lane.reset(seq, anchor);
+        }
+        let hb = inp.st8.head_base;
+        while self.row_lane.pushed_next < self.st8_seen {
+            let g = self.row_lane.pushed_next;
+            self.row_lane.pushed_next += 1;
+            let i = g.saturating_sub(hb);
+            if i + 1 >= inp.st8.cs.len() {
+                return;
+            }
+            let mut emb: Vec<f32> = inp.st8.cs[i + 1]
+                .iter()
+                .zip(&inp.st8.cs[i])
+                .map(|(hi, lo)| (*hi - *lo) as f32)
+                .collect();
+            l2_normalize(&mut emb);
+            self.row_lane.obs.push(RowObs {
+                g,
+                emb,
+                pf: g * 8 + 4,
+                start: 0.08 * g as f32,
+                end: 0.08 * (g + 1) as f32,
+            });
+        }
+    }
+
+    /// Decide and emit the row lane for the current segment (design §15.4).
+    fn flush_rows(&mut self, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>, final_flush: bool) {
+        if !inp.p.row_dtw || self.row_lane.obs.is_empty() {
+            return;
+        }
+        let open = self.burst.as_ref().map(|b| b.seq);
+        let closed = final_flush || open != Some(self.row_lane.burst_seq);
+        if !closed && self.row_lane.eval_len == self.row_lane.obs.len() {
+            return;
+        }
+        self.row_lane.eval_len = self.row_lane.obs.len();
+        let seg_floor = (inp.p.min_conf - 0.15).max(0.0);
+        let lane_b: Vec<bool> = inp
+            .templates
+            .per_cmd
+            .iter()
+            .map(|t| !(t.phrase_len < 2 || t.force_single))
+            .collect();
+        let max_m = inp
+            .templates
+            .per_cmd
+            .iter()
+            .enumerate()
+            .filter(|(ci, _)| lane_b[*ci])
+            .flat_map(|(_, t)| t.rows.iter().map(Vec::len))
+            .max()
+            .unwrap_or(0);
+        loop {
+            if self.row_lane.seg_start >= self.row_lane.obs.len() {
+                break;
+            }
+            match judge_rows(
+                &self.row_lane.obs,
+                self.row_lane.seg_start,
+                &inp.templates.per_cmd,
+                &lane_b,
+                inp.p.min_conf,
+                seg_floor,
+                &mut self.row_lane.scratch,
+            ) {
+                RowDecision::Complete(hit) => self.emit_row_hit(hit, inp, sink),
+                RowDecision::Reject(consume) => {
+                    self.row_lane.seg_start = (consume + 1).max(self.row_lane.seg_start + 1);
+                }
+                RowDecision::Wait => {
+                    if row_hopeless(self.row_lane.obs.len() - self.row_lane.seg_start, max_m) {
+                        self.row_lane.seg_start += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if closed {
+            self.row_lane.reset(0, 0);
+        }
+    }
+
+    fn emit_row_hit(&mut self, hit: RowHit, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>) {
+        // Rows absorbed before the first diagonal are still part of this word attempt; a held
+        // single inside them belongs to the same span.
+        let seg0_start = self.row_lane.obs[self.row_lane.seg_start].start;
+        let o0 = &self.row_lane.obs[hit.start_idx];
+        let o1 = &self.row_lane.obs[hit.end_idx];
+        let (g0, g1) = (o0.g, o1.g);
+        let (start, end, peak_frame, score) = (o0.start, o1.end, o1.pf, hit.score);
+        if nuclei_diag_on() {
+            eprintln!(
+                "[nlive-rdtw] {} rows {}-{} ({:.2}-{:.2}s) diag={} score={:.4}",
+                inp.cmds.get(hit.cmd).map(String::as_str).unwrap_or("?"),
+                g0,
+                g1,
+                start,
+                end,
+                hit.diag,
+                score
+            );
+        }
+        let a = Accepted {
+            score,
+            peak_frame,
+            cmd: hit.cmd,
+            start_sec: start,
+            end_sec: end,
+        };
+        emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf);
+        self.row_lane.seg_start = hit.end_idx + 1;
+        self.multi.consumed_until_pf = self.multi.consumed_until_pf.max(peak_frame);
+        while self.multi.seg_start < self.multi.obs.len()
+            && self.multi.obs[self.multi.seg_start].pf <= self.multi.consumed_until_pf
+        {
+            self.multi.seg_start += 1;
+        }
+        if let Some(h) = self.multi.held {
+            let t = h.pf as f32 * 0.01;
+            if t >= seg0_start - 1e-4 && t <= end + 1e-4 {
+                self.multi.held = None;
+            }
+        }
     }
 
     /// Feed every newly available envelope frame through the open burst's counter; returns nuclei
@@ -650,6 +840,9 @@ impl LiveNuclei {
                 self.flush_multi(inp, sink, true);
                 self.multi.reset(bseq);
             }
+            if self.multi.consumed_until_pf > 0 && pf <= self.multi.consumed_until_pf {
+                continue; // Already covered by a row-lane emission
+            }
             self.multi.obs.push(NucObs {
                 pf,
                 emb,
@@ -678,47 +871,79 @@ impl LiveNuclei {
         }
         let now = self.env_base + self.env.len();
         let weak_floor = (inp.p.min_conf - 0.15).max(0.0);
+        let row_on = inp.p.row_dtw;
+        // The row lane completes at the last template row, so the nucleus-lane early path has no
+        // counterpart there; keep the switch inert instead of letting it alter lane A only.
+        let early_emit = inp.p.early_emit && !row_on;
+        let lane_a: Vec<bool> = inp
+            .templates
+            .per_cmd
+            .iter()
+            .map(|t| t.phrase_len < 2 || t.force_single)
+            .collect();
         let gate = |s: usize, e: usize, c: usize| word_gate(inp, s, e, c);
         let mut scratch = AlignScratch::default();
         loop {
             if let Some(h) = self.multi.held {
+                // The row lane runs before this each advance, so a longer command that fits the
+                // hold was already evaluated and cleared it. The timer still bounds the wait.
                 if now.saturating_sub(h.since) >= inp.p.single_wait_frames {
                     self.emit_held(h, inp, sink);
                     self.multi.seg_start = h.obs_idx + 1;
                     self.multi.held = None;
                     continue;
                 }
-                if let MultiDecision::Complete(hit) | MultiDecision::Early(hit) =
-                    judge_multi_longer(
-                        &self.multi.obs,
-                        self.multi.seg_start,
-                        &inp.templates.per_cmd,
-                        inp.p.min_conf,
-                        weak_floor,
-                        inp.p.early_emit,
-                        Some(&gate),
-                        &mut scratch,
-                    )
-                {
-                    if hit.ref_len >= 2 && hit.start_idx <= h.obs_idx && h.obs_idx <= hit.end_idx {
-                        self.emit_hit(hit, inp, sink);
-                        self.multi.seg_start = hit.end_idx + 1;
-                        self.multi.held = None;
-                        continue;
+                if !row_on {
+                    if let MultiDecision::Complete(hit) | MultiDecision::Early(hit) =
+                        judge_multi_longer(
+                            &self.multi.obs,
+                            self.multi.seg_start,
+                            &inp.templates.per_cmd,
+                            inp.p.min_conf,
+                            weak_floor,
+                            early_emit,
+                            Some(&gate),
+                            &mut scratch,
+                        )
+                    {
+                        if hit.ref_len >= 2
+                            && hit.start_idx <= h.obs_idx
+                            && h.obs_idx <= hit.end_idx
+                        {
+                            self.emit_hit(hit, inp, sink);
+                            self.multi.seg_start = hit.end_idx + 1;
+                            self.multi.held = None;
+                            continue;
+                        }
                     }
                 }
                 break;
             }
-            match judge_multi(
-                &self.multi.obs,
-                self.multi.seg_start,
-                &inp.templates.per_cmd,
-                inp.p.min_conf,
-                weak_floor,
-                inp.p.early_emit,
-                Some(&gate),
-                &mut scratch,
-            ) {
+            let decision = if row_on {
+                judge_multi_with_lane(
+                    &self.multi.obs,
+                    self.multi.seg_start,
+                    &inp.templates.per_cmd,
+                    inp.p.min_conf,
+                    weak_floor,
+                    early_emit,
+                    Some(&gate),
+                    &lane_a,
+                    &mut scratch,
+                )
+            } else {
+                judge_multi(
+                    &self.multi.obs,
+                    self.multi.seg_start,
+                    &inp.templates.per_cmd,
+                    inp.p.min_conf,
+                    weak_floor,
+                    early_emit,
+                    Some(&gate),
+                    &mut scratch,
+                )
+            };
+            match decision {
                 MultiDecision::Complete(hit) => {
                     if hit.ref_len == 1 && hit.k == 1 && inp.p.single_wait {
                         self.multi.held = Some(HeldSingle {
@@ -750,31 +975,40 @@ impl LiveNuclei {
         }
     }
 
-    fn emit_hit(&self, hit: super::identity::WordHit, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>) {
+    fn emit_hit(
+        &mut self,
+        hit: super::identity::WordHit,
+        inp: &LiveInputs<'_>,
+        sink: &mut LiveSink<'_>,
+    ) {
         let o0 = &self.multi.obs[hit.start_idx];
         let o1 = &self.multi.obs[hit.end_idx];
         let anchor = &self.multi.obs[hit.match_idx];
+        let (start, end, score, peak_frame) = (o0.start, o1.end, hit.score, anchor.pf);
         if nuclei_diag_on() {
             eprintln!(
                 "[nlive-multi] {} start={:.2}s anchor={:.2}s k={} score={:.4}",
                 inp.cmds.get(hit.cmd).map(String::as_str).unwrap_or("?"),
-                o0.start,
-                anchor.pf as f64 * 0.01,
+                start,
+                peak_frame as f64 * 0.01,
                 hit.k,
-                hit.score
+                score
             );
         }
         let a = Accepted {
-            score: hit.score,
-            peak_frame: anchor.pf,
+            score,
+            peak_frame,
             cmd: hit.cmd,
-            start_sec: o0.start,
-            end_sec: o1.end,
+            start_sec: start,
+            end_sec: end,
         };
         emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf);
+        if inp.p.row_dtw {
+            self.row_lane.advance_past_time(end);
+        }
     }
 
-    fn emit_held(&self, h: HeldSingle, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>) {
+    fn emit_held(&mut self, h: HeldSingle, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>) {
         if nuclei_diag_on() {
             eprintln!(
                 "[nlive-multi] held {} release pf={} score={:.4}",
@@ -791,6 +1025,17 @@ impl LiveNuclei {
             end_sec: h.end,
         };
         emit_with_refractory(a, sink.accepted, inp.p.refr_pf, sink.refr_until_pf);
+        if inp.p.row_dtw {
+            // The single won the hold: a row stream still tracking the same segment would emit the
+            // longer command a moment later, so consume that segment instead of leaving it alive.
+            let tracks_same = self.row_lane.seg_start < self.row_lane.obs.len()
+                && self.row_lane.obs[self.row_lane.seg_start].start <= h.end + 1e-4;
+            if tracks_same {
+                self.row_lane.seg_start = self.row_lane.obs.len();
+            } else {
+                self.row_lane.advance_past_time(h.end);
+            }
+        }
     }
 
     fn close_multi(&mut self, inp: &LiveInputs<'_>, sink: &mut LiveSink<'_>) {
@@ -800,14 +1045,32 @@ impl LiveNuclei {
         }
         let weak_floor = (inp.p.min_conf - 0.15).max(0.0);
         let gate = |s: usize, e: usize, c: usize| word_gate(inp, s, e, c);
-        let CloseResult { hits, rejected } = judge_multi_close(
-            &self.multi.obs,
-            self.multi.seg_start,
-            &inp.templates.per_cmd,
-            inp.p.min_conf,
-            weak_floor,
-            Some(&gate),
-        );
+        let lane_a: Vec<bool> = inp
+            .templates
+            .per_cmd
+            .iter()
+            .map(|t| t.phrase_len < 2 || t.force_single)
+            .collect();
+        let CloseResult { hits, rejected } = if inp.p.row_dtw {
+            judge_multi_close_with_lane(
+                &self.multi.obs,
+                self.multi.seg_start,
+                &inp.templates.per_cmd,
+                inp.p.min_conf,
+                weak_floor,
+                Some(&gate),
+                &lane_a,
+            )
+        } else {
+            judge_multi_close(
+                &self.multi.obs,
+                self.multi.seg_start,
+                &inp.templates.per_cmd,
+                inp.p.min_conf,
+                weak_floor,
+                Some(&gate),
+            )
+        };
         for hit in hits {
             self.emit_hit(hit, inp, sink);
         }
@@ -952,6 +1215,9 @@ mod tests {
                     recs: vec![vec![e0.clone(), e1.clone()]],
                     n: 2,
                 }),
+                rows: vec![],
+                phrase_len: 0,
+                force_single: false,
             }],
             char_dur_prior: 0.32,
         };
@@ -1025,6 +1291,9 @@ mod tests {
                         recs: vec![vec![e0.clone(), e1.clone()]],
                         n: 2,
                     }),
+                    rows: vec![],
+                    phrase_len: 0,
+                    force_single: false,
                 },
                 CommandTemplate {
                     centroid: e0.clone(),
@@ -1034,6 +1303,9 @@ mod tests {
                         recs: vec![vec![e0.clone()]],
                         n: 1,
                     }),
+                    rows: vec![],
+                    phrase_len: 0,
+                    force_single: false,
                 },
             ],
             char_dur_prior: 0.32,
@@ -1166,6 +1438,9 @@ mod tests {
                     recs: vec![vec![e0.clone(), e1.clone()]],
                     n: 2,
                 }),
+                rows: vec![],
+                phrase_len: 0,
+                force_single: false,
             }],
             char_dur_prior: 0.32,
         };
@@ -1203,4 +1478,192 @@ mod tests {
             "an unbuffered window is not a rejection"
         );
     }
+
+    #[test]
+    fn row_lane_emits_a_multi_syllable_command_from_the_row_stream() {
+        let mut e0 = vec![0.0f32; 256];
+        e0[0] = 1.0;
+        let templates = NucleiTemplates {
+            per_cmd: vec![CommandTemplate {
+                centroid: e0.clone(),
+                med_rows: 10.0,
+                exp_nuclei: 2,
+                seq: None,
+                rows: vec![vec![e0.clone(); 8]],
+                phrase_len: 2,
+                force_single: false,
+            }],
+            char_dur_prior: 0.32,
+        };
+        let p = NucleiParams {
+            row_dtw: true,
+            ..NucleiParams::default()
+        };
+        let act = Vec::new();
+        let cmds = vec!["w".to_string()];
+        let st8 = st8_with_rows(vec![e0; 8]);
+        let inp = LiveInputs {
+            p: &p,
+            templates: &templates,
+            st8: &st8,
+            act: &act,
+            act_base: 0,
+            cmds: &cmds,
+        };
+        let mut live = LiveNuclei::new(1);
+        live.burst = Some(LiveBurst {
+            counter: LiveCounter::new(6.0, 2.0, 12, 99.0, 25.0, false),
+            a10: 0,
+            counted_upto: 0,
+            n_nuclei: 0,
+            seq: 1,
+        });
+        live.burst_seq = 1;
+        live.st8_seen = 8;
+        live.sync_rows(&inp);
+        assert_eq!(live.row_lane.obs.len(), 8, "anchor row 0 is included");
+        let mut accepted = Vec::new();
+        let mut rejected = 0u64;
+        let mut refr = 0usize;
+        let mut sink = LiveSink {
+            accepted: &mut accepted,
+            rejected: &mut rejected,
+            refr_until_pf: &mut refr,
+        };
+        live.flush_rows(&inp, &mut sink, true);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].cmd, 0);
+        assert!(accepted[0].score > 0.99, "score={}", accepted[0].score);
+    }
+
+    fn row_switch_fixture() -> (NucleiTemplates, NucleiParams, St8Accum, Vec<String>) {
+        let mut e0 = vec![0.0f32; 256];
+        e0[0] = 1.0;
+        let templates = NucleiTemplates {
+            per_cmd: vec![CommandTemplate {
+                centroid: e0.clone(),
+                med_rows: 10.0,
+                exp_nuclei: 2,
+                seq: None,
+                rows: vec![vec![e0.clone(); 8]],
+                phrase_len: 2,
+                force_single: false,
+            }],
+            char_dur_prior: 0.32,
+        };
+        let p = NucleiParams {
+            row_dtw: true,
+            single_wait: true,
+            ..NucleiParams::default()
+        };
+        let st8 = st8_with_rows(vec![e0; 8]);
+        (templates, p, st8, vec!["w".to_string()])
+    }
+
+    #[test]
+    fn row_hit_clears_a_held_single_inside_its_span() {
+        let (templates, p, st8, cmds) = row_switch_fixture();
+        let act = Vec::new();
+        let inp = LiveInputs {
+            p: &p,
+            templates: &templates,
+            st8: &st8,
+            act: &act,
+            act_base: 0,
+            cmds: &cmds,
+        };
+        let mut live = LiveNuclei::new(1);
+        live.row_lane.reset(1, 0);
+        for g in 0..8 {
+            live.row_lane.obs.push(RowObs {
+                g,
+                emb: vec![1.0; 256],
+                pf: g * 8 + 4,
+                start: 0.08 * g as f32,
+                end: 0.08 * (g + 1) as f32,
+            });
+        }
+        live.multi.held = Some(HeldSingle {
+            obs_idx: 0,
+            pf: 12,
+            cmd: 0,
+            score: 0.9,
+            start: 0.08,
+            end: 0.16,
+            since: 0,
+        });
+        let mut accepted = Vec::new();
+        let mut rejected = 0u64;
+        let mut refr = 0usize;
+        let mut sink = LiveSink {
+            accepted: &mut accepted,
+            rejected: &mut rejected,
+            refr_until_pf: &mut refr,
+        };
+        live.emit_row_hit(
+            RowHit {
+                start_idx: 0,
+                end_idx: 7,
+                cmd: 0,
+                score: 1.0,
+                diag: 8,
+                phrase_len: 2,
+            },
+            &inp,
+            &mut sink,
+        );
+        assert!(live.multi.held.is_none(), "the longer command wins");
+        assert_eq!(accepted.len(), 1);
+    }
+
+    #[test]
+    fn held_single_wins_and_consumes_a_row_segment_tracking_it() {
+        let (templates, p, st8, cmds) = row_switch_fixture();
+        let act = Vec::new();
+        let inp = LiveInputs {
+            p: &p,
+            templates: &templates,
+            st8: &st8,
+            act: &act,
+            act_base: 0,
+            cmds: &cmds,
+        };
+        let mut live = LiveNuclei::new(1);
+        live.row_lane.reset(1, 0);
+        for g in 0..8 {
+            live.row_lane.obs.push(RowObs {
+                g,
+                emb: vec![1.0; 256],
+                pf: g * 8 + 4,
+                start: 0.08 * g as f32,
+                end: 0.08 * (g + 1) as f32,
+            });
+        }
+        let held = HeldSingle {
+            obs_idx: 0,
+            pf: 12,
+            cmd: 0,
+            score: 0.9,
+            start: 0.08,
+            end: 0.16,
+            since: 0,
+        };
+        let mut accepted = Vec::new();
+        let mut rejected = 0u64;
+        let mut refr = 0usize;
+        let mut sink = LiveSink {
+            accepted: &mut accepted,
+            rejected: &mut rejected,
+            refr_until_pf: &mut refr,
+        };
+        live.emit_held(held, &inp, &mut sink);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(
+            live.row_lane.seg_start,
+            live.row_lane.obs.len(),
+            "the losing row segment must not emit a second trigger"
+        );
+    }
+
+
 }

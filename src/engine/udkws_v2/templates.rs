@@ -66,6 +66,12 @@ pub(crate) struct CommandTemplate {
     pub exp_nuclei: usize,
     /// Per-recording character centroids; `None` = not a sequence command (one nucleus, or every split failed)
     pub seq: Option<CmdSeqTemplate>,
+    /// Per-recording 80 ms rows over the active span (each row L2-normalized) -- the row-stream DTW reference
+    pub rows: Vec<Vec<Vec<f32>>>,
+    /// Command length in characters, filled by `construct::plan_templates` (not persisted in the cache)
+    pub phrase_len: usize,
+    /// The user forced single-nucleus emission (`multi_nuclei == false`); filled by `plan_templates`
+    pub force_single: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -108,6 +114,7 @@ pub(crate) fn build_nuclei_template_for_cmd(
     let mut all_rows: Vec<Vec<f32>> = Vec::new();
     let mut rec_cnt: Vec<f64> = Vec::new();
     let mut seq_recs: Vec<Vec<Vec<f32>>> = Vec::new();
+    let mut rows_recs: Vec<Vec<Vec<f32>>> = Vec::new();
     let mut nuclei_counts: Vec<f64> = Vec::new();
     for f in &files {
         // L1 dual-compatible read: recordings are ciphertext in the release form (recordings::read_wav_auto detects the magic)
@@ -134,6 +141,11 @@ pub(crate) fn build_nuclei_template_for_cmd(
             .collect();
         let keep8_n = keep8.len();
         if keep8_n > 0 {
+            let mut rec_rows = keep8.clone();
+            for r in &mut rec_rows {
+                l2_normalize(r);
+            }
+            rows_recs.push(rec_rows);
             all_rows.extend(keep8);
         }
         let act = act_flags_10ms_adaptive(&samples, &vp);
@@ -212,6 +224,9 @@ pub(crate) fn build_nuclei_template_for_cmd(
             recs: seq_recs,
             n: exp_nuclei,
         }),
+        rows: rows_recs,
+        phrase_len: 0,
+        force_single: false,
         exp_nuclei,
     })
 }

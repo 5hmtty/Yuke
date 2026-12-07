@@ -70,6 +70,14 @@ pub struct EngineParams {
     pub single_wait: bool,
     /// Emit a multi-syllable command as soon as only one candidate remains.
     pub early_emit: bool,
+    /// Experimental multi-syllable lane: align the 80 ms row stream against recorded row sequences.
+    pub row_dtw: bool,
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"))
 }
 
 fn min_conf_default() -> f64 {
@@ -105,6 +113,7 @@ impl Default for EngineParams {
             act_gate_fixed: true,
             single_wait: false,
             early_emit: false,
+            row_dtw: env_flag("VIQ_ROW_DTW"),
         }
     }
 }
@@ -806,7 +815,12 @@ impl Engine {
                     round_half_even((p.peak_frame as f64 * 0.01 - nuc.p.ident_back_sec - 0.04) / 0.08)
                         .max(0) as usize
                 });
-                let keep_abs = ident_need.unwrap_or(curve_need).min(curve_need);
+                let mut keep_abs = ident_need.unwrap_or(curve_need).min(curve_need);
+                if nuc.p.row_dtw {
+                    if let Some(r) = live.row_keep_row() {
+                        keep_abs = keep_abs.min(r);
+                    }
+                }
                 let drop = keep_abs.saturating_sub(nuc.st8.head_base);
                 if drop > DROP_ST8_ROWS {
                     nuc.st8.trim_head(drop);
@@ -918,6 +932,8 @@ pub struct NucleiParams {
     pub single_wait: bool,
     /// "Emit a multi-syllable command as soon as only one candidate remains" runtime switch.
     pub early_emit: bool,
+    /// Multi-syllable row-stream DTW lane (experimental; env `VIQ_ROW_DTW`).
+    pub row_dtw: bool,
     pub ident_back_sec: f64, // Identity window [τ − ident_back_sec, τ + ident_fwd_sec]
     pub ident_fwd_sec: f64,
     pub act_db: f64,
@@ -942,6 +958,7 @@ impl NucleiParams {
         np.act_db = v.act_db;
         np.single_wait = v.single_wait;
         np.early_emit = v.early_emit;
+        np.row_dtw = v.row_dtw;
         np
     }
 }
@@ -981,6 +998,7 @@ impl Default for NucleiParams {
             single_wait_frames: 30,
             single_wait: false,
             early_emit: false,
+            row_dtw: false,
         }
     }
 }
