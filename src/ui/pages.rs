@@ -1070,20 +1070,19 @@ impl ViqApp {
                             }
                         });
                         ui.end_row();
-                        ui.label(t(k::UI_CHK_NOISE_MODEL))
-                            .on_hover_text(t(k::UI_HINT_NOISE_MODEL));
+                        ui.label(t(k::UI_CHK_NOISE_MODEL));
                         ui.horizontal(|ui| {
                             pad_to_value_edge(ui);
                             let mut n = self.settings.noise_model;
                             if ui.checkbox(&mut n, "").changed() {
                                 self.confirm = Some(Confirm::NoiseModel { enable: n });
                             }
+                            ui.label("ⓘ").on_hover_text(t(k::UI_HINT_NOISE_MODEL));
                         });
                         ui.end_row();
                         // Multi-syllable priority: a single-syllable hit is held briefly so a longer command
                         // starting at the same point can claim it.
-                        ui.label(t(k::UI_CHK_SINGLE_WAIT))
-                            .on_hover_text(t(k::UI_HINT_SINGLE_WAIT));
+                        ui.label(t(k::UI_CHK_SINGLE_WAIT));
                         ui.horizontal(|ui| {
                             pad_to_value_edge(ui);
                             let mut b = self.settings.single_wait;
@@ -1095,6 +1094,7 @@ impl ViqApp {
                                     ..Default::default()
                                 });
                             }
+                            ui.label("ⓘ").on_hover_text(t(k::UI_HINT_SINGLE_WAIT));
                         });
                         ui.end_row();
 
