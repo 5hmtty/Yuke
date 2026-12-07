@@ -203,7 +203,14 @@ impl ViqApp {
         }
         ui.separator();
 
-        if self.rec_counts.get(cmd).copied().unwrap_or(0) == 0 {
+        // The tips line keeps its height after the first take ever recorded: letting it vanish
+        // moved every control below (including the record button) under the cursor.
+        if self.rec_counts.values().any(|&n| n > 0) {
+            ui.allocate_space(egui::vec2(
+                0.0,
+                ui.text_style_height(&egui::TextStyle::Body),
+            ));
+        } else {
             ui.colored_label(WARN_COLOR, t(k::UI_HINT_NO_RECS));
         }
 
