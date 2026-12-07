@@ -273,7 +273,7 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
             .and_then(|x| x.as_bool())
             .unwrap_or(true),
         hud_enabled: g("hud_enabled").and_then(|x| x.as_bool()).unwrap_or(false),
-        hud_edit: false,
+        hud_edit: g("hud_edit").and_then(|x| x.as_bool()).unwrap_or(false),
         hud_opacity: g("hud_opacity")
             .and_then(|x| x.as_f64())
             .unwrap_or(0.72)
@@ -2368,6 +2368,7 @@ impl ViqApp {
         );
         o.insert("language".into(), serde_json::json!(s.language));
         o.insert("hud_enabled".into(), serde_json::json!(s.hud_enabled));
+        o.insert("hud_edit".into(), serde_json::json!(s.hud_edit));
         o.insert("hud_opacity".into(), serde_json::json!(s.hud_opacity));
         o.insert(
             "hud_rect".into(),
@@ -2538,9 +2539,10 @@ impl eframe::App for ViqApp {
         if let Some((r, count, last)) = self.pending_rec.take() {
             r.save(count, &last);
         }
+        // Keep the edit-mode choice across restarts (the checkbox reflects it), but persist the
+        // rectangle the user left behind first so the overlay reopens where it was.
         if self.settings.hud_edit {
             self.remember_hud_rect();
-            self.settings.hud_edit = false;
             self.persist_settings();
         }
         self.persist_window_geometry();
@@ -3677,6 +3679,7 @@ mod tests {
         app.settings.auto_start_recognize = true;
         app.settings.noise_model = true;
         app.settings.hud_enabled = true;
+        app.settings.hud_edit = true;
         app.settings.voice_toggle_cmd = "__probe_cmd__".into(); // The voice toggle is written back by persist
         app.persist_settings();
         let disk: serde_json::Value = serde_json::from_str(
@@ -3714,6 +3717,11 @@ mod tests {
             "the HUD toggle must be persisted"
         );
         assert_eq!(
+            disk["hud_edit"].as_bool(),
+            Some(true),
+            "the HUD edit-mode switch must be persisted"
+        );
+        assert_eq!(
             disk["voice_toggle_cmd"].as_str(),
             Some("__probe_cmd__"),
             "the voice-global toggle command id is persisted"
@@ -3736,6 +3744,10 @@ mod tests {
         assert!(
             reloaded.hud_enabled,
             "the HUD toggle must survive a restart"
+        );
+        assert!(
+            reloaded.hud_edit,
+            "the HUD edit-mode switch must survive a restart"
         );
         assert_eq!(
             reloaded.voice_toggle_cmd, "__probe_cmd__",

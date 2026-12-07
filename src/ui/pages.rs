@@ -1190,8 +1190,8 @@ impl ViqApp {
                                 crate::hud::set_edit_mode(edit);
                                 if !edit {
                                     self.remember_hud_rect();
-                                    self.persist_settings();
                                 }
+                                self.persist_settings();
                                 self.status = t(k::MSG_SAVED_LIVE);
                             }
                             ui.weak(t(k::UI_HINT_HUD_EDIT));
