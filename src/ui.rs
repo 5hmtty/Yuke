@@ -2271,6 +2271,7 @@ impl ViqApp {
         o.insert("aec_mode".into(), serde_json::json!(s.aec_mode));
         o.insert("vad_gate".into(), serde_json::json!(s.vad_gate));
         o.insert("sv_gate".into(), serde_json::json!(s.sv_gate));
+        o.insert("noise_model".into(), serde_json::json!(s.noise_model));
         o.insert("ident_fwd_sec".into(), serde_json::json!(s.ident_fwd_sec));
         o.insert("ident_fwd_discrete".into(), serde_json::json!(true));
         o.insert("hotkey_mode".into(), serde_json::json!(s.hotkey_mode));
@@ -3586,6 +3587,8 @@ mod tests {
         });
         app.settings.record_enabled = false;
         app.settings.auto_start_recognize = true;
+        app.settings.noise_model = true;
+        app.settings.hud_enabled = true;
         app.settings.voice_toggle_cmd = "__probe_cmd__".into(); // The voice toggle is written back by persist
         app.persist_settings();
         let disk: serde_json::Value = serde_json::from_str(
@@ -3613,6 +3616,16 @@ mod tests {
         assert_eq!(disk["record_enabled"].as_bool(), Some(false));
         assert_eq!(disk["auto_start_recognize"].as_bool(), Some(true));
         assert_eq!(
+            disk["noise_model"].as_bool(),
+            Some(true),
+            "the noise-robust model toggle must be persisted"
+        );
+        assert_eq!(
+            disk["hud_enabled"].as_bool(),
+            Some(true),
+            "the HUD toggle must be persisted"
+        );
+        assert_eq!(
             disk["voice_toggle_cmd"].as_str(),
             Some("__probe_cmd__"),
             "the voice-global toggle command id is persisted"
@@ -3628,6 +3641,14 @@ mod tests {
         assert_eq!(reloaded.record_enabled, false);
         assert_eq!(reloaded.auto_start_recognize, true);
         assert_eq!(reloaded.device, "");
+        assert!(
+            reloaded.noise_model,
+            "the noise-robust model toggle must survive a restart"
+        );
+        assert!(
+            reloaded.hud_enabled,
+            "the HUD toggle must survive a restart"
+        );
         assert_eq!(
             reloaded.voice_toggle_cmd, "__probe_cmd__",
             "the voice-global toggle is restored after a restart"
