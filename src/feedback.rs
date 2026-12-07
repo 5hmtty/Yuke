@@ -46,6 +46,8 @@ pub struct CueConfig {
     pub toggle_on: String,
     /// `""` means "follow `preset`".
     pub toggle_off: String,
+    /// Commands whose cue is switched off in the trigger table (empty = every command speaks).
+    pub muted: Vec<String>,
 }
 
 impl Default for CueConfig {
@@ -56,6 +58,7 @@ impl Default for CueConfig {
             preset: "chime".into(),
             toggle_on: "rising".into(),
             toggle_off: "falling".into(),
+            muted: Vec::new(),
         }
     }
 }
@@ -292,6 +295,9 @@ impl CuePlayer {
         if !self.cfg.enabled || self.cfg.volume <= 0.0 {
             return false;
         }
+        if self.cfg.muted.iter().any(|m| m == cmd) {
+            return false;
+        }
         let now = Instant::now();
         if let Some(t) = self.last_any {
             if now.duration_since(t) < ANY_CMD_GAP {
@@ -470,6 +476,18 @@ mod tests {
         p.set_config(cfg);
         assert!(p.play(CueKind::Default, "cmd1"));
         assert!(!p.play(CueKind::Default, "cmd1"), "within 150 ms: suppressed");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn muted_commands_stay_silent() {
+        let (mut p, seen) = player();
+        let mut cfg = CueConfig::default();
+        cfg.enabled = true;
+        cfg.muted = vec!["cmd9".to_string()];
+        p.set_config(cfg);
+        assert!(!p.play(CueKind::Default, "cmd9"));
+        assert!(p.play(CueKind::Default, "cmd1"));
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 

@@ -1446,7 +1446,8 @@ impl ViqApp {
     }
 
     /// Destructive-action confirmation and rename dialogs (called every frame from update, single entry point)
-    /// Cue-tone window: master switch, volume, the global tone, and the toggle on/off tones.
+    /// Cue-tone window: master switch, volume, the tone for ordinary commands, the two toggle
+    /// rows, and (collapsed by default) the table of commands that speak.
     pub(super) fn draw_cue_window(&mut self, ctx: &egui::Context) {
         if !self.cue_open {
             return;
@@ -1457,8 +1458,32 @@ impl ViqApp {
         let mut preset = self.settings.cue_preset.clone();
         let mut on = self.settings.cue_on.clone();
         let mut off = self.settings.cue_off.clone();
+        let mut muted = self.settings.cue_muted.clone();
+        let mut table_open = self.cue_table_open;
+        // Dragging the slider changes the value every frame; audition at most every 200 ms.
+        let may_preview = self
+            .cue_preview_at
+            .map_or(true, |t| t.elapsed() > std::time::Duration::from_millis(200));
         let mut preview: Option<String> = None;
         let mut dirty = false;
+
+        // Rows for the trigger table: every configured command, with its cue switched on by default.
+        let rows: Vec<(String, String, bool)> = self
+            .cfg
+            .get("commands")
+            .and_then(|v| v.as_object())
+            .map(|o| {
+                o.keys()
+                    .map(|id| {
+                        (
+                            id.clone(),
+                            self.cmd_display(id),
+                            !self.settings.cue_muted.iter().any(|m| m == id),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         egui::Window::new(t(k::UI_LBL_FEEDBACK))
             .open(&mut open)
@@ -1466,7 +1491,7 @@ impl ViqApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_width(340.0);
+                ui.set_width(360.0);
                 if ui
                     .checkbox(&mut enabled, t(k::UI_CHK_CUE_ENABLED))
                     .changed()
@@ -1484,14 +1509,14 @@ impl ViqApp {
                         .changed()
                     {
                         dirty = true;
+                        if may_preview {
+                            preview = Some(preset.clone());
+                        }
                     }
                     ui.label(format!("{:.0}%", volume * 100.0));
-                    if ui.button(t(k::UI_BTN_PREVIEW)).clicked() {
-                        preview = Some(preset.clone());
-                    }
                 });
-                ui.add_space(4.0);
-                ui.label(t(k::UI_LBL_CUE_PRESET));
+                ui.separator();
+                ui.label(egui::RichText::new(t(k::UI_LBL_CUE_TAP)).strong());
                 egui::Grid::new("cue_preset_grid")
                     .num_columns(3)
                     .spacing([8.0, 4.0])
@@ -1509,30 +1534,15 @@ impl ViqApp {
                             }
                         }
                     });
-                ui.add_space(4.0);
-                ui.separator();
+                ui.add_space(6.0);
                 ui.label(egui::RichText::new(t(k::UI_LBL_CUE_TOGGLE)).strong());
                 let mut toggle_row = |ui: &mut egui::Ui, salt: &str, val: &mut String, label: String| {
                     ui.horizontal(|ui| {
                         ui.label(label);
-                        let text = if val.is_empty() {
-                            t(k::UI_OPT_CUE_DEFAULT)
-                        } else {
-                            t(super::cue_preset_key(val))
-                        };
                         egui::ComboBox::from_id_salt(salt)
-                            .selected_text(text)
+                            .selected_text(t(super::cue_preset_key(val)))
                             .width(150.0)
                             .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(val.is_empty(), t(k::UI_OPT_CUE_DEFAULT))
-                                    .clicked()
-                                    && !val.is_empty()
-                                {
-                                    val.clear();
-                                    dirty = true;
-                                    preview = Some(preset.clone());
-                                }
                                 for id in crate::feedback::ALL_PRESETS {
                                     if ui
                                         .selectable_label(val.as_str() == id, t(super::cue_preset_key(id)))
@@ -1549,7 +1559,70 @@ impl ViqApp {
                 };
                 toggle_row(ui, "cue_toggle_on", &mut on, t(k::UI_LBL_CUE_TOGGLE_ON));
                 toggle_row(ui, "cue_toggle_off", &mut off, t(k::UI_LBL_CUE_TOGGLE_OFF));
-                ui.weak(t(k::UI_HINT_CUE_TOGGLE));
+                ui.add_space(6.0);
+                ui.separator();
+                if ui.button(t(k::UI_BTN_CUE_MANAGE)).clicked() {
+                    table_open = !table_open;
+                }
+                if table_open {
+                    let rh = ui.spacing().interact_size.y;
+                    let mut toggle_all: Option<bool> = None;
+                    let mut row_toggles: Vec<(String, bool)> = Vec::new();
+                    let all_on = rows.iter().all(|r| r.2);
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        egui_extras::TableBuilder::new(ui)
+                            .id_salt("cue_cmd_table")
+                            .striped(true)
+                            .min_scrolled_height(60.0)
+                            .max_scroll_height(180.0)
+                            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                            .column(egui_extras::Column::initial(60.0).at_least(52.0))
+                            .column(egui_extras::Column::remainder().at_least(90.0))
+                            .header(rh, |mut header| {
+                                // Header checkbox: one click selects all, like the pronunciation list.
+                                header.col(|ui| {
+                                    let mut v = all_on;
+                                    if ui.checkbox(&mut v, t(k::UI_TBL_ENABLED)).changed() {
+                                        toggle_all = Some(v);
+                                    }
+                                });
+                                header.col(|ui| {
+                                    ui.weak(t(k::UI_TBL_NAME));
+                                });
+                            })
+                            .body(|mut body| {
+                                for (id, label, on) in &rows {
+                                    body.row(rh, |mut row| {
+                                        row.col(|ui| {
+                                            let mut v = *on;
+                                            if ui.checkbox(&mut v, "").changed() && v != *on {
+                                                row_toggles.push((id.clone(), v));
+                                            }
+                                        });
+                                        row.col(|ui| {
+                                            ui.label(label);
+                                        });
+                                    });
+                                }
+                            });
+                    });
+                    if let Some(all) = toggle_all {
+                        if all {
+                            muted.clear();
+                        } else {
+                            muted = rows.iter().map(|r| r.0.clone()).collect();
+                        }
+                        dirty = true;
+                    }
+                    for (id, want) in row_toggles {
+                        if want {
+                            muted.retain(|m| m != &id);
+                        } else if !muted.contains(&id) {
+                            muted.push(id);
+                        }
+                        dirty = true;
+                    }
+                }
             });
 
         if dirty {
@@ -1558,13 +1631,16 @@ impl ViqApp {
             self.settings.cue_preset = preset;
             self.settings.cue_on = on;
             self.settings.cue_off = off;
+            self.settings.cue_muted = muted;
             self.persist_settings();
             self.sync_cue();
         }
         if let Some(id) = preview {
             self.cue.preview(&id);
+            self.cue_preview_at = Some(std::time::Instant::now());
         }
         self.cue_open = open;
+        self.cue_table_open = table_open;
     }
 
     pub(super) fn draw_modals(&mut self, ctx: &egui::Context) {

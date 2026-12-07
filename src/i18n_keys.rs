@@ -330,6 +330,8 @@ pub mod k {
     pub const UI_BTN_CONFIRM_DELETE: &str = "ui_btn_confirm_delete";
     /// Copy text
     pub const UI_BTN_COPY_TEXT: &str = "ui_btn_copy_text";
+    /// Manage trigger commands
+    pub const UI_BTN_CUE_MANAGE: &str = "ui_btn_cue_manage";
     /// Delete
     pub const UI_BTN_DELETE: &str = "ui_btn_delete";
     /// Delete group
@@ -364,8 +366,6 @@ pub mod k {
     pub const UI_BTN_OVERWRITE_SAVE: &str = "ui_btn_overwrite_save";
     /// Play
     pub const UI_BTN_PLAY: &str = "ui_btn_play";
-    /// Preview
-    pub const UI_BTN_PREVIEW: &str = "ui_btn_preview";
     /// Privacy Policy
     pub const UI_BTN_PRIVACY_POLICY: &str = "ui_btn_privacy_policy";
     /// Rebuild all voice templates
@@ -442,8 +442,6 @@ pub mod k {
     pub const UI_HDR_RECOGNITION: &str = "ui_hdr_recognition";
     /// Continuous voice-command-to-key tool. Speak a word, press a key.
     pub const UI_HINT_APP_TAGLINE: &str = "ui_hint_app_tagline";
-    /// Toggles can use separate tones for on and off; “Default” follows the tone above.
-    pub const UI_HINT_CUE_TOGGLE: &str = "ui_hint_cue_toggle";
     /// Input-mapping tool: follow the target game's terms of service — account risk is yours. Sends standard keyboard events only; no memory reading, no injection.
     pub const UI_HINT_DISCLAIMER_KEYS: &str = "ui_hint_disclaimer_keys";
     /// Auto gate (live)
@@ -520,8 +518,8 @@ pub mod k {
     pub const UI_LBL_AEC: &str = "ui_lbl_aec";
     /// Command
     pub const UI_LBL_CMD: &str = "ui_lbl_cmd";
-    /// Tone
-    pub const UI_LBL_CUE_PRESET: &str = "ui_lbl_cue_preset";
+    /// Command tones
+    pub const UI_LBL_CUE_TAP: &str = "ui_lbl_cue_tap";
     /// Toggle commands
     pub const UI_LBL_CUE_TOGGLE: &str = "ui_lbl_cue_toggle";
     /// Off
@@ -612,8 +610,6 @@ pub mod k {
     pub const UI_OPT_COMPAT2_VK: &str = "ui_opt_compat2_vk";
     /// Compat 3 (legacy)
     pub const UI_OPT_COMPAT3_LEGACY: &str = "ui_opt_compat3_legacy";
-    /// Default
-    pub const UI_OPT_CUE_DEFAULT: &str = "ui_opt_cue_default";
     /// Disabled
     pub const UI_OPT_DISABLED: &str = "ui_opt_disabled";
     /// Enrolled

@@ -144,6 +144,8 @@ struct Settings {    hotkey: String,             // Key toggle hotkey (e.g. "CTR
     /// Tone ids for a toggle switching on / off; empty means "follow `cue_preset`".
     cue_on: String,
     cue_off: String,
+    /// Commands switched off in the cue table (everything else speaks).
+    cue_muted: Vec<String>,
 }
 
 impl Default for Settings {
@@ -179,6 +181,7 @@ impl Default for Settings {
             cue_preset: "chime".into(),
             cue_on: "rising".into(),
             cue_off: "falling".into(),
+            cue_muted: Vec::new(),
         }
     }
 }
@@ -340,6 +343,16 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
             .to_string(),
         cue_on: cue_toggle(raw, "on").unwrap_or_else(|| "rising".into()),
         cue_off: cue_toggle(raw, "off").unwrap_or_else(|| "falling".into()),
+        cue_muted: cue_get(raw, "muted")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
         language: g("language")
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
@@ -778,6 +791,10 @@ pub struct ViqApp {
     cue: crate::feedback::CuePlayer,
     /// Cue-tone window open state (not persisted).
     cue_open: bool,
+    /// Trigger-command table unfolded inside the cue window (not persisted).
+    cue_table_open: bool,
+    /// Last volume-slider preview, throttled so dragging does not machine-gun the tone.
+    cue_preview_at: Option<std::time::Instant>,
 }
 
 impl ViqApp {
@@ -928,6 +945,8 @@ impl ViqApp {
             hud_gen: 0,
             cue: crate::feedback::CuePlayer::default(),
             cue_open: false,
+            cue_table_open: false,
+            cue_preview_at: None,
         };
         app.log_file = {
             let logs = crate::user_data_dir().join("logs");
@@ -2274,6 +2293,7 @@ impl ViqApp {
             preset: s.cue_preset.clone(),
             toggle_on: s.cue_on.clone(),
             toggle_off: s.cue_off.clone(),
+            muted: s.cue_muted.clone(),
         }
     }
 
@@ -2459,6 +2479,18 @@ impl ViqApp {
         o.insert("hud_enabled".into(), serde_json::json!(s.hud_enabled));
         o.insert("hud_edit".into(), serde_json::json!(s.hud_edit));
         o.insert("hud_opacity".into(), serde_json::json!(s.hud_opacity));
+        // Prune muted ids that no longer exist so a deleted command cannot keep a stale entry.
+        let known: std::collections::HashSet<&str> = self
+            .cfg
+            .get("commands")
+            .and_then(|v| v.as_object())
+            .map(|o| o.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let muted: Vec<&String> = s
+            .cue_muted
+            .iter()
+            .filter(|m| known.contains(m.as_str()))
+            .collect();
         o.insert(
             "feedback".into(),
             serde_json::json!({
@@ -2466,6 +2498,7 @@ impl ViqApp {
                 "volume": s.cue_volume,
                 "preset": s.cue_preset,
                 "toggle": { "on": s.cue_on, "off": s.cue_off },
+                "muted": muted,
             }),
         );
         o.insert(
@@ -3784,6 +3817,11 @@ mod tests {
         app.settings.cue_volume = 0.7;
         app.settings.cue_preset = "ding".into();
         app.settings.cue_on = String::new(); // empty = follow the global preset
+        // One live command and one stale id: persistence must prune the stale one.
+        app.cfg["commands"] = serde_json::json!({
+            "probe": {"enabled": true, "key": "K", "mode": "tap"}
+        });
+        app.settings.cue_muted = vec!["probe".to_string(), "deleted".to_string()];
         app.settings.voice_toggle_cmd = "__probe_cmd__".into(); // The voice toggle is written back by persist
         app.persist_settings();
         let disk: serde_json::Value = serde_json::from_str(
@@ -3835,6 +3873,11 @@ mod tests {
         );
         assert_eq!(disk["feedback"]["toggle"]["off"].as_str(), Some("falling"));
         assert_eq!(
+            disk["feedback"]["muted"],
+            serde_json::json!(["probe"]),
+            "muted ids are pruned to commands that still exist"
+        );
+        assert_eq!(
             disk["voice_toggle_cmd"].as_str(),
             Some("__probe_cmd__"),
             "the voice-global toggle command id is persisted"
@@ -3867,6 +3910,7 @@ mod tests {
         assert_eq!(reloaded.cue_preset, "ding");
         assert_eq!(reloaded.cue_on, "");
         assert_eq!(reloaded.cue_off, "falling");
+        assert_eq!(reloaded.cue_muted, vec!["probe".to_string()]);
         assert_eq!(
             reloaded.voice_toggle_cmd, "__probe_cmd__",
             "the voice-global toggle is restored after a restart"
