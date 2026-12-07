@@ -1446,6 +1446,127 @@ impl ViqApp {
     }
 
     /// Destructive-action confirmation and rename dialogs (called every frame from update, single entry point)
+    /// Cue-tone window: master switch, volume, the global tone, and the toggle on/off tones.
+    pub(super) fn draw_cue_window(&mut self, ctx: &egui::Context) {
+        if !self.cue_open {
+            return;
+        }
+        let mut open = true;
+        let mut enabled = self.settings.cue_enabled;
+        let mut volume = self.settings.cue_volume;
+        let mut preset = self.settings.cue_preset.clone();
+        let mut on = self.settings.cue_on.clone();
+        let mut off = self.settings.cue_off.clone();
+        let mut preview: Option<String> = None;
+        let mut dirty = false;
+
+        egui::Window::new(t(k::UI_LBL_FEEDBACK))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                if ui
+                    .checkbox(&mut enabled, t(k::UI_CHK_CUE_ENABLED))
+                    .changed()
+                {
+                    dirty = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(t(k::UI_LBL_CUE_VOLUME));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut volume, 0.0..=1.0)
+                                .show_value(false)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    ui.label(format!("{:.0}%", volume * 100.0));
+                    if ui.button(t(k::UI_BTN_PREVIEW)).clicked() {
+                        preview = Some(preset.clone());
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(t(k::UI_LBL_CUE_PRESET));
+                egui::Grid::new("cue_preset_grid")
+                    .num_columns(3)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        for (i, id) in crate::feedback::GLOBAL_PRESETS.iter().enumerate() {
+                            if ui
+                                .radio_value(&mut preset, (*id).to_string(), t(super::cue_preset_key(id)))
+                                .changed()
+                            {
+                                dirty = true;
+                                preview = Some((*id).to_string());
+                            }
+                            if i % 3 == 2 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(egui::RichText::new(t(k::UI_LBL_CUE_TOGGLE)).strong());
+                let mut toggle_row = |ui: &mut egui::Ui, salt: &str, val: &mut String, label: String| {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        let text = if val.is_empty() {
+                            t(k::UI_OPT_CUE_DEFAULT)
+                        } else {
+                            t(super::cue_preset_key(val))
+                        };
+                        egui::ComboBox::from_id_salt(salt)
+                            .selected_text(text)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(val.is_empty(), t(k::UI_OPT_CUE_DEFAULT))
+                                    .clicked()
+                                    && !val.is_empty()
+                                {
+                                    val.clear();
+                                    dirty = true;
+                                    preview = Some(preset.clone());
+                                }
+                                for id in crate::feedback::ALL_PRESETS {
+                                    if ui
+                                        .selectable_label(val.as_str() == id, t(super::cue_preset_key(id)))
+                                        .clicked()
+                                        && val.as_str() != id
+                                    {
+                                        *val = id.to_string();
+                                        dirty = true;
+                                        preview = Some(id.to_string());
+                                    }
+                                }
+                            });
+                    });
+                };
+                toggle_row(ui, "cue_toggle_on", &mut on, t(k::UI_LBL_CUE_TOGGLE_ON));
+                toggle_row(ui, "cue_toggle_off", &mut off, t(k::UI_LBL_CUE_TOGGLE_OFF));
+                ui.weak(t(k::UI_HINT_CUE_TOGGLE));
+            });
+
+        if dirty {
+            self.settings.cue_enabled = enabled;
+            self.settings.cue_volume = volume;
+            self.settings.cue_preset = preset;
+            self.settings.cue_on = on;
+            self.settings.cue_off = off;
+            self.persist_settings();
+            self.sync_cue();
+        }
+        if let Some(id) = preview {
+            self.cue.preview(&id);
+        }
+        self.cue_open = open;
+    }
+
     pub(super) fn draw_modals(&mut self, ctx: &egui::Context) {
         if self.about_open {
             let ver = env!("CARGO_PKG_VERSION");

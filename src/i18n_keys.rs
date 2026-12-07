@@ -344,6 +344,8 @@ pub mod k {
     pub const UI_BTN_GOT_IT: &str = "ui_btn_got_it";
     /// Macro ⤢
     pub const UI_BTN_MACRO_EDIT: &str = "ui_btn_macro_edit";
+    /// Manage…
+    pub const UI_BTN_MANAGE: &str = "ui_btn_manage";
     /// ↓
     pub const UI_BTN_MOVE_DOWN: &str = "ui_btn_move_down";
     /// ↑
@@ -362,6 +364,8 @@ pub mod k {
     pub const UI_BTN_OVERWRITE_SAVE: &str = "ui_btn_overwrite_save";
     /// Play
     pub const UI_BTN_PLAY: &str = "ui_btn_play";
+    /// Preview
+    pub const UI_BTN_PREVIEW: &str = "ui_btn_preview";
     /// Privacy Policy
     pub const UI_BTN_PRIVACY_POLICY: &str = "ui_btn_privacy_policy";
     /// Rebuild all voice templates
@@ -398,6 +402,8 @@ pub mod k {
     pub const UI_BTN_TEXT_EDIT: &str = "ui_btn_text_edit";
     /// Auto-adjust activation gate
     pub const UI_CHK_AUTO_GATE: &str = "ui_chk_auto_gate";
+    /// Play a cue on every trigger
+    pub const UI_CHK_CUE_ENABLED: &str = "ui_chk_cue_enabled";
     /// Noise-robust model
     pub const UI_CHK_NOISE_MODEL: &str = "ui_chk_noise_model";
     /// Non-voice rejection
@@ -408,6 +414,22 @@ pub mod k {
     pub const UI_CHK_SINGLE_WAIT: &str = "ui_chk_single_wait";
     /// Speaker verification
     pub const UI_CHK_SPEAKER_VERIFY: &str = "ui_chk_speaker_verify";
+    /// Blip
+    pub const UI_CUE_BLIP: &str = "ui_cue_blip";
+    /// Chime
+    pub const UI_CUE_CHIME: &str = "ui_cue_chime";
+    /// Ding
+    pub const UI_CUE_DING: &str = "ui_cue_ding";
+    /// Double
+    pub const UI_CUE_DOUBLE: &str = "ui_cue_double";
+    /// Falling
+    pub const UI_CUE_FALLING: &str = "ui_cue_falling";
+    /// Low pulse
+    pub const UI_CUE_LOWPULSE: &str = "ui_cue_lowpulse";
+    /// Rising
+    pub const UI_CUE_RISING: &str = "ui_cue_rising";
+    /// Toot
+    pub const UI_CUE_TOOT: &str = "ui_cue_toot";
     /// Audio
     pub const UI_HDR_AUDIO: &str = "ui_hdr_audio";
     /// Experimental features
@@ -420,6 +442,8 @@ pub mod k {
     pub const UI_HDR_RECOGNITION: &str = "ui_hdr_recognition";
     /// Continuous voice-command-to-key tool. Speak a word, press a key.
     pub const UI_HINT_APP_TAGLINE: &str = "ui_hint_app_tagline";
+    /// Toggles can use separate tones for on and off; “Default” follows the tone above.
+    pub const UI_HINT_CUE_TOGGLE: &str = "ui_hint_cue_toggle";
     /// Input-mapping tool: follow the target game's terms of service — account risk is yours. Sends standard keyboard events only; no memory reading, no injection.
     pub const UI_HINT_DISCLAIMER_KEYS: &str = "ui_hint_disclaimer_keys";
     /// Auto gate (live)
@@ -496,6 +520,18 @@ pub mod k {
     pub const UI_LBL_AEC: &str = "ui_lbl_aec";
     /// Command
     pub const UI_LBL_CMD: &str = "ui_lbl_cmd";
+    /// Tone
+    pub const UI_LBL_CUE_PRESET: &str = "ui_lbl_cue_preset";
+    /// Toggle commands
+    pub const UI_LBL_CUE_TOGGLE: &str = "ui_lbl_cue_toggle";
+    /// Off
+    pub const UI_LBL_CUE_TOGGLE_OFF: &str = "ui_lbl_cue_toggle_off";
+    /// On
+    pub const UI_LBL_CUE_TOGGLE_ON: &str = "ui_lbl_cue_toggle_on";
+    /// Volume
+    pub const UI_LBL_CUE_VOLUME: &str = "ui_lbl_cue_volume";
+    /// Cue tone
+    pub const UI_LBL_FEEDBACK: &str = "ui_lbl_feedback";
     /// Game window:
     pub const UI_LBL_GAME_WINDOW: &str = "ui_lbl_game_window";
     /// Activation gate (dB):
@@ -576,6 +612,8 @@ pub mod k {
     pub const UI_OPT_COMPAT2_VK: &str = "ui_opt_compat2_vk";
     /// Compat 3 (legacy)
     pub const UI_OPT_COMPAT3_LEGACY: &str = "ui_opt_compat3_legacy";
+    /// Default
+    pub const UI_OPT_CUE_DEFAULT: &str = "ui_opt_cue_default";
     /// Disabled
     pub const UI_OPT_DISABLED: &str = "ui_opt_disabled";
     /// Enrolled

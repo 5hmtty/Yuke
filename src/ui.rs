@@ -137,6 +137,13 @@ struct Settings {    hotkey: String,             // Key toggle hotkey (e.g. "CTR
     hud_opacity: f64,
     /// Last HUD rectangle in logical points: [x, y, w, h].
     hud_rect: Option<[f64; 4]>,
+    // Trigger cue tones: VR users cannot see the HUD, so a short tone confirms a trigger.
+    cue_enabled: bool,
+    cue_volume: f64,
+    cue_preset: String,
+    /// Tone ids for a toggle switching on / off; empty means "follow `cue_preset`".
+    cue_on: String,
+    cue_off: String,
 }
 
 impl Default for Settings {
@@ -167,7 +174,41 @@ impl Default for Settings {
             hud_edit: false,
             hud_opacity: 0.72,
             hud_rect: None,
+            cue_enabled: false,
+            cue_volume: 0.5,
+            cue_preset: "chime".into(),
+            cue_on: "rising".into(),
+            cue_off: "falling".into(),
         }
+    }
+}
+
+/// Read one key of the `feedback` object (cue tones); absent object = defaults.
+fn cue_get<'a>(raw: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    raw.get("feedback").and_then(|f| f.get(key))
+}
+
+/// Read one direction of `feedback.toggle`. An explicit empty string means "follow the global
+/// preset", so it must survive the round trip instead of collapsing into the default.
+fn cue_toggle(raw: &serde_json::Value, key: &str) -> Option<String> {
+    raw.get("feedback")
+        .and_then(|f| f.get("toggle"))
+        .and_then(|t| t.get(key))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// Localized label key for a cue tone id (unknown ids read as the default tone).
+pub(super) fn cue_preset_key(id: &str) -> &'static str {
+    match id {
+        "ding" => k::UI_CUE_DING,
+        "blip" => k::UI_CUE_BLIP,
+        "toot" => k::UI_CUE_TOOT,
+        "lowpulse" => k::UI_CUE_LOWPULSE,
+        "double" => k::UI_CUE_DOUBLE,
+        "rising" => k::UI_CUE_RISING,
+        "falling" => k::UI_CUE_FALLING,
+        _ => k::UI_CUE_CHIME,
     }
 }
 
@@ -285,6 +326,20 @@ fn settings_from_raw(raw: &serde_json::Value) -> Settings {
             let v: Vec<f64> = a.iter().filter_map(|x| x.as_f64()).collect();
             (v.len() == 4 && v[2] > 0.0 && v[3] > 0.0).then_some([v[0], v[1], v[2], v[3]])
         }),
+        cue_enabled: cue_get(raw, "enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        cue_volume: cue_get(raw, "volume")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0),
+        cue_preset: cue_get(raw, "preset")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("chime")
+            .to_string(),
+        cue_on: cue_toggle(raw, "on").unwrap_or_else(|| "rising".into()),
+        cue_off: cue_toggle(raw, "off").unwrap_or_else(|| "falling".into()),
         language: g("language")
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
@@ -719,6 +774,10 @@ pub struct ViqApp {
     hud: HudSlot,
     /// Monotonic request id for `hud`; see `HudSlot`.
     hud_gen: u64,
+    /// Cue-tone player used by the settings window for previews; triggers use the processor's own.
+    cue: crate::feedback::CuePlayer,
+    /// Cue-tone window open state (not persisted).
+    cue_open: bool,
 }
 
 impl ViqApp {
@@ -867,6 +926,8 @@ impl ViqApp {
             auto_update_at: None,
             hud: HudSlot::Off,
             hud_gen: 0,
+            cue: crate::feedback::CuePlayer::default(),
+            cue_open: false,
         };
         app.log_file = {
             let logs = crate::user_data_dir().join("logs");
@@ -2204,6 +2265,33 @@ impl ViqApp {
         }
     }
 
+    /// Cue settings as the player expects them.
+    fn cue_config(&self) -> crate::feedback::CueConfig {
+        let s = &self.settings;
+        crate::feedback::CueConfig {
+            enabled: s.cue_enabled,
+            volume: s.cue_volume as f32,
+            preset: s.cue_preset.clone(),
+            toggle_on: s.cue_on.clone(),
+            toggle_off: s.cue_off.clone(),
+        }
+    }
+
+    /// Push cue settings into the processors (preview player + the running capture, if any).
+    /// Cheap when nothing changed, so it can run every frame.
+    fn sync_cue(&mut self) {
+        let cfg = self.cue_config();
+        if self.cue.config() != &cfg {
+            self.cue.set_config(cfg.clone());
+        }
+        if let Some(c) = self.ctx.as_ref() {
+            let mut p = c.proc.lock().unwrap_or_else(|e| e.into_inner());
+            if p.cue.config() != &cfg {
+                p.cue.set_config(cfg);
+            }
+        }
+    }
+
     #[cfg_attr(test, allow(dead_code))]
     fn hud_rect(&self) -> Option<crate::hud::HudRect> {
         self.settings.hud_rect.map(|r| crate::hud::HudRect {
@@ -2371,6 +2459,15 @@ impl ViqApp {
         o.insert("hud_enabled".into(), serde_json::json!(s.hud_enabled));
         o.insert("hud_edit".into(), serde_json::json!(s.hud_edit));
         o.insert("hud_opacity".into(), serde_json::json!(s.hud_opacity));
+        o.insert(
+            "feedback".into(),
+            serde_json::json!({
+                "enabled": s.cue_enabled,
+                "volume": s.cue_volume,
+                "preset": s.cue_preset,
+                "toggle": { "on": s.cue_on, "off": s.cue_off },
+            }),
+        );
         o.insert(
             "hud_rect".into(),
             match s.hud_rect {
@@ -2552,6 +2649,7 @@ impl eframe::App for ViqApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.window_frame_housekeeping(ctx);
         self.poll_hud();
+        self.sync_cue();
         if crate::single_instance::poll_show_request() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)); // Restore a minimised window first
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -2609,6 +2707,7 @@ impl eframe::App for ViqApp {
         self.draw_edit_popup(ctx);
         self.draw_macro_editor(ctx);
         self.draw_mutex_editor(ctx);
+        self.draw_cue_window(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             self.tab_bar(ui);
@@ -3681,6 +3780,10 @@ mod tests {
         app.settings.noise_model = true;
         app.settings.hud_enabled = true;
         app.settings.hud_edit = true;
+        app.settings.cue_enabled = true;
+        app.settings.cue_volume = 0.7;
+        app.settings.cue_preset = "ding".into();
+        app.settings.cue_on = String::new(); // empty = follow the global preset
         app.settings.voice_toggle_cmd = "__probe_cmd__".into(); // The voice toggle is written back by persist
         app.persist_settings();
         let disk: serde_json::Value = serde_json::from_str(
@@ -3722,6 +3825,15 @@ mod tests {
             Some(true),
             "the HUD edit-mode switch must be persisted"
         );
+        assert_eq!(disk["feedback"]["enabled"].as_bool(), Some(true));
+        assert_eq!(disk["feedback"]["volume"].as_f64(), Some(0.7));
+        assert_eq!(disk["feedback"]["preset"].as_str(), Some("ding"));
+        assert_eq!(
+            disk["feedback"]["toggle"]["on"].as_str(),
+            Some(""),
+            "an empty toggle row must survive as \"follow the global tone\""
+        );
+        assert_eq!(disk["feedback"]["toggle"]["off"].as_str(), Some("falling"));
         assert_eq!(
             disk["voice_toggle_cmd"].as_str(),
             Some("__probe_cmd__"),
@@ -3750,6 +3862,11 @@ mod tests {
             reloaded.hud_edit,
             "the HUD edit-mode switch must survive a restart"
         );
+        assert!(reloaded.cue_enabled);
+        assert!((reloaded.cue_volume - 0.7).abs() < 1e-9);
+        assert_eq!(reloaded.cue_preset, "ding");
+        assert_eq!(reloaded.cue_on, "");
+        assert_eq!(reloaded.cue_off, "falling");
         assert_eq!(
             reloaded.voice_toggle_cmd, "__probe_cmd__",
             "the voice-global toggle is restored after a restart"

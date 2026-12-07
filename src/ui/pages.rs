@@ -1206,6 +1206,26 @@ impl ViqApp {
                         });
                         ui.end_row();
 
+                        // -- Trigger cue tone (sound feedback; the HUD is invisible in VR) --
+                        ui.label(t(k::UI_LBL_FEEDBACK));
+                        ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
+                            let text = if self.settings.cue_enabled {
+                                format!(
+                                    "{} · {:.0}%",
+                                    t(super::cue_preset_key(&self.settings.cue_preset)),
+                                    self.settings.cue_volume * 100.0
+                                )
+                            } else {
+                                t(k::UI_OPT_OFF)
+                            };
+                            ui.weak(text);
+                            if ui.button(t(k::UI_BTN_MANAGE)).clicked() {
+                                self.cue_open = true;
+                            }
+                        });
+                        ui.end_row();
+
                         // -- Keys --
                         ui.vertical(|ui| {
                             ui.add_space(8.0);

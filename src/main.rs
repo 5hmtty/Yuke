@@ -14,6 +14,7 @@ pub use platform::{elevate, keys, single_instance, update};
 
 mod config;
 mod crypto;
+mod feedback;
 mod hud;
 mod i18n_keys;
 mod lang;
