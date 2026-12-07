@@ -1163,6 +1163,19 @@ impl ViqApp {
                             }
                         });
                         ui.end_row();
+                        // A failed start keeps the persisted intent, so the checkbox stays on and
+                        // this line explains why no overlay appeared.
+                        if let HudSlot::Failed(e) = &self.hud {
+                            if self.settings.hud_enabled {
+                                ui.label("");
+                                ui.label(
+                                    egui::RichText::new(t(k::UI_HINT_HUD_FAILED))
+                                        .color(egui::Color32::from_rgb(198, 96, 96)),
+                                )
+                                .on_hover_text(e.as_str());
+                                ui.end_row();
+                            }
+                        }
 
                         ui.label(t(k::UI_LBL_HUD_EDIT));
                         ui.horizontal(|ui| {

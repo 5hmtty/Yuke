@@ -436,6 +436,8 @@ pub mod k {
     pub const UI_HINT_HOLD_ROUTE: &str = "ui_hint_hold_route";
     /// Checked: drag to move, drag corners/edges to resize
     pub const UI_HINT_HUD_EDIT: &str = "ui_hint_hud_edit";
+    /// The overlay failed to start; unavailable this session
+    pub const UI_HINT_HUD_FAILED: &str = "ui_hint_hud_failed";
     /// Handled by the macro
     pub const UI_HINT_KEY_BY_MACRO: &str = "ui_hint_key_by_macro";
     /// key (e.g. B or CTRL+H)

@@ -567,6 +567,22 @@ pub(super) struct LogRow {
     pub kind: LogKind,
 }
 
+/// HUD lifecycle. Starting the overlay blocks until its window exists (up to three seconds), so it
+/// runs on a worker thread: blocking the UI thread there freezes the first frame at launch and the
+/// settings page on every toggle. `req` invalidates results whose request was superseded by a
+/// toggle-off, so a late handle is dropped instead of resurrecting a disabled overlay.
+#[allow(dead_code)]
+enum HudSlot {
+    Off,
+    Starting {
+        rx: std::sync::mpsc::Receiver<Result<crate::hud::HudHandle, String>>,
+        req: u64,
+    },
+    /// The handle is held for its `Drop` (posts WM_CLOSE and joins the overlay thread), not read.
+    On(crate::hud::HudHandle),
+    Failed(String),
+}
+
 pub struct ViqApp {
     tab: Tab,
     model_dir: String,
@@ -698,9 +714,11 @@ pub struct ViqApp {
     update_check_inflight: bool, // A manual update check is in flight (button greyed out against double clicks)
     auto_update_launched: bool, // The startup automatic check has been triggered (once per process)
     auto_update_at: Option<std::time::Instant>, // Fires the startup automatic check after a few seconds
-    /// HUD window thread (None = disabled or failed to start).
+    /// Overlay lifecycle: off, starting on a worker thread, running, or failed this session.
     #[cfg_attr(test, allow(dead_code))]
-    hud: Option<crate::hud::HudHandle>,
+    hud: HudSlot,
+    /// Monotonic request id for `hud`; see `HudSlot`.
+    hud_gen: u64,
 }
 
 impl ViqApp {
@@ -847,7 +865,8 @@ impl ViqApp {
             update_check_inflight: false,
             auto_update_launched: false,
             auto_update_at: None,
-            hud: None,
+            hud: HudSlot::Off,
+            hud_gen: 0,
         };
         app.log_file = {
             let logs = crate::user_data_dir().join("logs");
@@ -2194,7 +2213,8 @@ impl ViqApp {
         })
     }
 
-    /// Start/stop the HUD thread and push live settings into a running one.
+    /// Start/stop the HUD thread and push live settings into a running one. Starting is
+    /// asynchronous: this only records the intent and hands the work to `start_hud`.
     fn sync_hud(&mut self) {
         // Unit tests construct many ViqApp instances; do not create real overlay
         // windows (or message loops) in that environment.
@@ -2205,31 +2225,98 @@ impl ViqApp {
         #[cfg(not(test))]
         {
             if self.settings.hud_enabled {
-                if self.hud.is_none() {
-                    let cfg = crate::hud::HudConfig {
-                        opacity: self.settings.hud_opacity as f32,
-                        rect: self.hud_rect(),
-                    };
-                    match crate::hud::start(cfg) {
-                        Ok(h) => self.hud = Some(h),
-                        Err(e) => {
-                            self.settings.hud_enabled = false;
-                            self.settings.hud_edit = false;
-                            self.status = format!("HUD failed to start: {e:#}");
-                            eprintln!("[hud] start failed: {e:#}");
-                        }
+                match &self.hud {
+                    HudSlot::Off | HudSlot::Failed(_) => self.start_hud(),
+                    HudSlot::Starting { .. } => {}
+                    HudSlot::On(_) => {
+                        crate::hud::set_opacity(self.settings.hud_opacity as f32);
+                        crate::hud::set_edit_mode(self.settings.hud_edit);
                     }
-                } else {
-                    crate::hud::set_opacity(self.settings.hud_opacity as f32);
-                    crate::hud::set_edit_mode(self.settings.hud_edit);
                 }
             } else {
-                // Dropping the handle posts WM_CLOSE and joins the HUD thread.
                 if self.settings.hud_edit {
                     self.remember_hud_rect();
                 }
-                self.hud = None;
                 self.settings.hud_edit = false;
+                self.stop_hud();
+            }
+        }
+    }
+
+    /// Hand one start request to a worker thread. `hud::start` waits for the overlay window and
+    /// bails while the static enabled flag is still set, so the worker first lets a superseded
+    /// start finish tearing down instead of reporting a spurious "already running".
+    #[cfg_attr(test, allow(dead_code))]
+    fn start_hud(&mut self) {
+        self.hud_gen += 1;
+        let req = self.hud_gen;
+        let cfg = crate::hud::HudConfig {
+            opacity: self.settings.hud_opacity as f32,
+            rect: self.hud_rect(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("yuke-hud-start".into())
+            .spawn(move || {
+                for _ in 0..40 {
+                    if !crate::hud::is_enabled() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let _ = tx.send(crate::hud::start(cfg).map_err(|e| format!("{e:#}")));
+            });
+        match spawned {
+            Ok(_) => self.hud = HudSlot::Starting { rx, req },
+            Err(e) => {
+                let msg = format!("failed to spawn the HUD thread: {e}");
+                self.log(&msg);
+                self.status = format!("HUD failed to start: {msg}");
+                self.hud = HudSlot::Failed(msg);
+            }
+        }
+    }
+
+    /// Drop the overlay (a running handle posts WM_CLOSE and joins on drop) and invalidate any
+    /// in-flight start, whose handle is then discarded when it arrives.
+    #[cfg_attr(test, allow(dead_code))]
+    fn stop_hud(&mut self) {
+        self.hud_gen += 1;
+        self.hud = HudSlot::Off;
+    }
+
+    /// Adopt a finished start request. Called once per frame, so the UI never waits on the overlay
+    /// thread; a failure keeps the persisted intent and surfaces as `Failed` instead of silently
+    /// unchecking the setting.
+    fn poll_hud(&mut self) {
+        let (req, res) = match &self.hud {
+            HudSlot::Starting { rx, req } => (*req, rx.try_recv()),
+            _ => return,
+        };
+        match res {
+            Ok(Ok(handle)) => {
+                if req == self.hud_gen && self.settings.hud_enabled {
+                    self.hud = HudSlot::On(handle);
+                    crate::hud::set_opacity(self.settings.hud_opacity as f32);
+                    crate::hud::set_edit_mode(self.settings.hud_edit);
+                } else {
+                    self.hud = HudSlot::Off;
+                }
+            }
+            Ok(Err(e)) => {
+                if req == self.hud_gen {
+                    self.log(&format!("HUD failed to start: {e}"));
+                    self.status = format!("HUD failed to start: {e}");
+                    self.hud = HudSlot::Failed(e);
+                } else {
+                    self.hud = HudSlot::Off;
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if req == self.hud_gen {
+                    self.hud = HudSlot::Failed("the HUD thread exited before reporting".into());
+                }
             }
         }
     }
@@ -2461,6 +2548,7 @@ impl eframe::App for ViqApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.window_frame_housekeeping(ctx);
+        self.poll_hud();
         if crate::single_instance::poll_show_request() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)); // Restore a minimised window first
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -3656,6 +3744,31 @@ mod tests {
         // Cleanup: remove the settings.json written by the test (under the test exe directory's config/)
         let _ = std::fs::remove_file(crate::config_path("settings.json"));
         let _ = std::fs::remove_dir_all("PROBE_TEST_DIR_SETTINGS");
+    }
+
+    /// A failed overlay start must keep the persisted intent: the old code cleared `hud_enabled`, so
+    /// the next settings write turned a transient start failure into a permanently unchecked box.
+    #[test]
+    fn hud_start_failure_keeps_the_user_intent() {
+        let mut app = ViqApp::new("PROBE_TEST_DIR_HUD_FAIL");
+        app.stop_hotkey_thread();
+        app.hotkey_manager = None;
+        app.settings.hud_enabled = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.hud_gen += 1;
+        let req = app.hud_gen;
+        app.hud = HudSlot::Starting { rx, req };
+        tx.send(Err("boom".to_string())).unwrap();
+        app.poll_hud();
+        assert!(
+            matches!(app.hud, HudSlot::Failed(_)),
+            "the failure must be surfaced, not swallowed"
+        );
+        assert!(
+            app.settings.hud_enabled,
+            "a transient start failure must not clear the user's choice"
+        );
+        let _ = std::fs::remove_dir_all("PROBE_TEST_DIR_HUD_FAIL");
     }
 
     /// Guard: while template parameters have changed and no restart has happened, both template-generation entry points must block and prompt for a restart.

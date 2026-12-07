@@ -213,6 +213,7 @@
  "ui_hint_early_emit": "Fire a multi-syllable command as soon as only one candidate remains, without waiting for the final syllable.",
  "ui_hint_gate_auto_current": "Auto gate (live)",
  "ui_hint_gate_range": "Activation gate: -75 to -15 (blank = -50)",
+ "ui_hint_hud_failed": "The overlay failed to start; unavailable this session",
  "ui_hint_key_by_macro": "Handled by the macro",
  "ui_hint_macro_key": "key (e.g. B or CTRL+H)",
  "ui_hint_macro_mode": "Play action sequence on trigger",
