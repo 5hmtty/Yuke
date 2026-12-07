@@ -18,10 +18,58 @@ const ATTACK_S: f32 = 0.008;
 /// Every cue is forced to silence over its last 10 ms so the file never ends on a step.
 const TAIL_S: f32 = 0.010;
 
-/// Everything a toggle row may select.
-pub const ALL_PRESETS: [&str; 8] = [
-    "chime", "ding", "blip", "toot", "lowpulse", "double", "rising", "falling",
-];
+/// One of the synthesized cue tones.
+///
+/// The variant order is the order the settings window shows them (two rows of four) and the index
+/// into [`CuePlayer`]'s sample bank, so do not reorder without updating both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Preset {
+    #[default]
+    Chime,
+    Ding,
+    Blip,
+    Toot,
+    LowPulse,
+    Double,
+    Rising,
+    Falling,
+}
+
+impl Preset {
+    pub const ALL: [Self; 8] = [
+        Self::Chime,
+        Self::Ding,
+        Self::Blip,
+        Self::Toot,
+        Self::LowPulse,
+        Self::Double,
+        Self::Rising,
+        Self::Falling,
+    ];
+
+    /// Stable id used by `settings.json`; never rename these.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Chime => "chime",
+            Self::Ding => "ding",
+            Self::Blip => "blip",
+            Self::Toot => "toot",
+            Self::LowPulse => "lowpulse",
+            Self::Double => "double",
+            Self::Rising => "rising",
+            Self::Falling => "falling",
+        }
+    }
+
+    /// Parse a settings value. `None` means "unknown id"; callers decide the fallback.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
 
 /// Which cue a trigger asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,11 +87,11 @@ pub enum CueKind {
 pub struct CueConfig {
     pub enabled: bool,
     pub volume: f32,
-    pub preset: String,
-    /// `""` means "follow `preset`".
-    pub toggle_on: String,
-    /// `""` means "follow `preset`".
-    pub toggle_off: String,
+    pub preset: Preset,
+    /// `None` = follow `preset` (legacy files may store an empty string here).
+    pub toggle_on: Option<Preset>,
+    /// `None` = follow `preset` (legacy files may store an empty string here).
+    pub toggle_off: Option<Preset>,
     /// Commands whose cue is switched off in the trigger table (empty = every command speaks).
     pub muted: Vec<String>,
 }
@@ -53,35 +101,21 @@ impl Default for CueConfig {
         Self {
             enabled: false,
             volume: 0.5,
-            preset: "chime".into(),
-            toggle_on: "rising".into(),
-            toggle_off: "falling".into(),
+            preset: Preset::Chime,
+            toggle_on: Some(Preset::Rising),
+            toggle_off: Some(Preset::Falling),
             muted: Vec::new(),
         }
     }
 }
 
 impl CueConfig {
-    /// Unknown ids collapse to the default preset instead of failing at play time.
-    pub fn resolved_preset(&self) -> &str {
-        if ALL_PRESETS.contains(&self.preset.as_str()) {
-            &self.preset
-        } else {
-            "chime"
-        }
-    }
-
-    /// Preset id for one trigger. An empty toggle row inherits the global preset.
-    pub fn preset_for(&self, kind: CueKind) -> &str {
-        let raw = match kind {
-            CueKind::Default => return self.resolved_preset(),
-            CueKind::On => &self.toggle_on,
-            CueKind::Off => &self.toggle_off,
-        };
-        if raw.is_empty() || !ALL_PRESETS.contains(&raw.as_str()) {
-            self.resolved_preset()
-        } else {
-            raw
+    /// Tone for one trigger; an unset toggle row inherits the global tone.
+    pub fn preset_for(&self, kind: CueKind) -> Preset {
+        match kind {
+            CueKind::Default => self.preset,
+            CueKind::On => self.toggle_on.unwrap_or(self.preset),
+            CueKind::Off => self.toggle_off.unwrap_or(self.preset),
         }
     }
 }
@@ -160,13 +194,13 @@ fn stitched(segs: &[(Seg, f32)]) -> Vec<f32> {
     out
 }
 
-fn samples_for(id: &str) -> Vec<f32> {
-    match id {
-        "chime" => sequence(&[
+fn samples_for(preset: Preset) -> Vec<f32> {
+    match preset {
+        Preset::Chime => sequence(&[
             Seg { f0: 784.0, f1: 784.0, dur: 0.070, tau: 0.030, harmony: &[], click: None },
             Seg { f0: 1046.0, f1: 1046.0, dur: 0.070, tau: 0.030, harmony: &[], click: None },
         ]),
-        "ding" => render(&Seg {
+        Preset::Ding => render(&Seg {
             f0: 880.0,
             f1: 880.0,
             dur: 0.120,
@@ -174,8 +208,8 @@ fn samples_for(id: &str) -> Vec<f32> {
             harmony: &[(2, 0.20)],
             click: None,
         }),
-        "blip" => render(&tone(1050.0, 0.070, 0.025)),
-        "toot" => render(&Seg {
+        Preset::Blip => render(&tone(1050.0, 0.070, 0.025)),
+        Preset::Toot => render(&Seg {
             f0: 520.0,
             f1: 520.0,
             dur: 0.150,
@@ -183,25 +217,24 @@ fn samples_for(id: &str) -> Vec<f32> {
             harmony: &[(3, 0.10)],
             click: None,
         }),
-        "lowpulse" => stitched(&[
+        Preset::LowPulse => stitched(&[
             (Seg { f0: 300.0, f1: 300.0, dur: 0.100, tau: 0.040, harmony: &[(2, 0.10)], click: None }, 0.080),
             (Seg { f0: 300.0, f1: 300.0, dur: 0.100, tau: 0.040, harmony: &[(2, 0.10)], click: None }, 0.0),
         ]),
-        "double" => stitched(&[
+        Preset::Double => stitched(&[
             (tone(880.0, 0.060, 0.035), 0.090),
             (tone(880.0, 0.060, 0.035), 0.0),
         ]),
-        "rising" => sequence(&[
+        Preset::Rising => sequence(&[
             tone(660.0, 0.070, 0.032),
             tone(880.0, 0.070, 0.032),
             tone(1100.0, 0.080, 0.040),
         ]),
-        "falling" => sequence(&[
+        Preset::Falling => sequence(&[
             tone(1100.0, 0.070, 0.032),
             tone(880.0, 0.070, 0.032),
             tone(660.0, 0.090, 0.040),
         ]),
-        _ => samples_for("chime"),
     }
 }
 
@@ -237,6 +270,8 @@ const SAME_CMD_GAP: Duration = Duration::from_millis(150);
 const ANY_CMD_GAP: Duration = Duration::from_millis(120);
 /// Extra slack on a buffer before it is reused (WinMM reads until the sound ends).
 const BUFFER_MARGIN: Duration = Duration::from_millis(60);
+/// Reusable output buffers; a cue is dropped rather than overwriting one still being played.
+const OUT_SLOTS: usize = 4;
 
 struct OutBuf {
     wav: Vec<u8>,
@@ -247,7 +282,8 @@ type Sink = Box<dyn FnMut(&[u8]) + Send>;
 
 pub struct CuePlayer {
     cfg: CueConfig,
-    pcm: HashMap<&'static str, Vec<i16>>,
+    /// One quantized bank per [`Preset`], indexed by the variant order.
+    pcm: [Vec<i16>; Preset::ALL.len()],
     out: Vec<OutBuf>,
     last_cmd: HashMap<String, Instant>,
     last_any: Option<Instant>,
@@ -262,10 +298,7 @@ impl Default for CuePlayer {
 
 impl CuePlayer {
     pub fn with_sink(sink: Sink) -> Self {
-        let mut pcm = HashMap::new();
-        for id in ALL_PRESETS {
-            pcm.insert(id, pcm16(&samples_for(id)));
-        }
+        let pcm = Preset::ALL.map(|p| pcm16(&samples_for(p)));
         Self {
             cfg: CueConfig::default(),
             pcm,
@@ -287,8 +320,8 @@ impl CuePlayer {
         &self.cfg
     }
 
-    /// Fire the cue for one trigger. Returns false when the cue was suppressed (disabled, debounced,
-    /// or every buffer still busy).
+    /// Fire the cue for one trigger. Returns false when the cue was suppressed (disabled, muted,
+    /// debounced, or every buffer still busy).
     pub fn play(&mut self, kind: CueKind, cmd: &str) -> bool {
         if !self.cfg.enabled || self.cfg.volume <= 0.0 {
             return false;
@@ -307,8 +340,7 @@ impl CuePlayer {
                 return false;
             }
         }
-        let id = self.cfg.preset_for(kind).to_owned();
-        if !self.emit(&id, now) {
+        if !self.emit(self.cfg.preset_for(kind), now) {
             return false;
         }
         self.last_any = Some(now);
@@ -317,21 +349,15 @@ impl CuePlayer {
     }
 
     /// Audition a preset regardless of `enabled` -- the user tunes the volume before turning it on.
-    pub fn preview(&mut self, id: &str) -> bool {
-        self.emit(id, Instant::now())
+    pub fn preview(&mut self, preset: Preset) -> bool {
+        self.emit(preset, Instant::now())
     }
 
-    fn emit(&mut self, id: &str, now: Instant) -> bool {
-        let Some(pcm) = self.pcm.get(id) else {
-            return false;
-        };
-        let slot = match self
-            .out
-            .iter()
-            .position(|b| b.free_at <= now)
-        {
+    fn emit(&mut self, preset: Preset, now: Instant) -> bool {
+        let pcm = &self.pcm[preset.index()];
+        let slot = match self.out.iter().position(|b| b.free_at <= now) {
             Some(i) => i,
-            None if self.out.len() < 4 => {
+            None if self.out.len() < OUT_SLOTS => {
                 self.out.push(OutBuf { wav: Vec::new(), free_at: now });
                 self.out.len() - 1
             }
@@ -342,7 +368,7 @@ impl CuePlayer {
         let buf = &mut self.out[slot];
         let data_len = pcm.len() * 2;
         buf.wav.clear();
-        buf.wav.reserve(44 + data_len);
+        buf.wav.reserve(45 + data_len);
         write_header(&mut buf.wav, data_len);
         for &s in pcm {
             let v = (s as f32 * volume).round().clamp(-32768.0, 32767.0) as i16;
@@ -378,46 +404,54 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    fn ms(id: &str) -> f32 {
-        samples_for(id).len() as f32 / SAMPLE_RATE as f32 * 1000.0
+    fn ms(preset: Preset) -> f32 {
+        samples_for(preset).len() as f32 / SAMPLE_RATE as f32 * 1000.0
     }
 
     #[test]
     fn preset_lengths_match_the_previewed_files() {
         let want = [
-            ("chime", 135.0),
-            ("ding", 120.0),
-            ("blip", 70.0),
-            ("toot", 150.0),
-            ("lowpulse", 280.0),
-            ("double", 210.0),
-            ("rising", 210.0),
-            ("falling", 220.0),
+            (Preset::Chime, 135.0),
+            (Preset::Ding, 120.0),
+            (Preset::Blip, 70.0),
+            (Preset::Toot, 150.0),
+            (Preset::LowPulse, 280.0),
+            (Preset::Double, 210.0),
+            (Preset::Rising, 210.0),
+            (Preset::Falling, 220.0),
         ];
-        for (id, expected) in want {
-            let got = ms(id);
+        for (preset, expected) in want {
+            let got = ms(preset);
             assert!(
                 (got - expected).abs() < 3.0,
-                "{id}: {got:.0} ms, expected about {expected} ms"
+                "{}: {got:.0} ms, expected about {expected} ms",
+                preset.id()
             );
         }
     }
 
     #[test]
     fn rendered_cues_are_soft_edged_and_not_clipped() {
-        for id in ALL_PRESETS {
-            let pcm = pcm16(&samples_for(id));
+        for preset in Preset::ALL {
+            let pcm = pcm16(&samples_for(preset));
             let peak = pcm.iter().map(|s| s.abs()).max().unwrap_or(0);
-            assert!(peak > 0, "{id}: silent");
+            assert!(peak > 0, "{}: silent", preset.id());
             assert!(
                 (peak as f32) <= PEAK * 32767.0 + 1.0,
-                "{id}: peak {peak} exceeds {:.0}",
+                "{}: peak {peak} exceeds {:.0}",
+                preset.id(),
                 PEAK * 32767.0
             );
-            assert!(pcm[0].abs() < 200, "{id}: starts with a step ({})", pcm[0]);
+            assert!(
+                pcm[0].abs() < 200,
+                "{}: starts with a step ({})",
+                preset.id(),
+                pcm[0]
+            );
             assert!(
                 pcm[pcm.len() - 1].abs() < 200,
-                "{id}: ends on a step ({})",
+                "{}: ends on a step ({})",
+                preset.id(),
                 pcm[pcm.len() - 1]
             );
         }
@@ -437,40 +471,38 @@ mod tests {
         let (mut p, seen) = player();
         assert!(!p.play(CueKind::Default, "cmd1"));
         assert!(seen.lock().unwrap().is_empty());
-        assert!(p.preview("chime"));
+        assert!(p.preview(Preset::Chime));
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn toggle_rows_inherit_the_global_preset_when_empty() {
-        let mut cfg = CueConfig::default();
-        cfg.preset = "toot".into();
-        cfg.toggle_on = String::new();
-        cfg.toggle_off = String::new();
+    fn toggle_rows_inherit_the_global_preset_when_unset() {
+        let cfg = CueConfig {
+            enabled: true,
+            preset: Preset::Toot,
+            toggle_on: None,
+            toggle_off: None,
+            ..Default::default()
+        };
         let mut p = CuePlayer::default();
         p.set_config(cfg);
-        assert_eq!(p.config().preset_for(CueKind::On), "toot");
-        assert_eq!(p.config().preset_for(CueKind::Off), "toot");
-        assert_eq!(p.config().preset_for(CueKind::Default), "toot");
+        assert_eq!(p.config().preset_for(CueKind::On), Preset::Toot);
+        assert_eq!(p.config().preset_for(CueKind::Off), Preset::Toot);
+        assert_eq!(p.config().preset_for(CueKind::Default), Preset::Toot);
     }
 
     #[test]
-    fn unknown_ids_fall_back_to_chime() {
-        let mut cfg = CueConfig::default();
-        cfg.preset = "nope".into();
-        cfg.toggle_on = "also-nope".into();
-        let p = CuePlayer::default();
-        let mut p = p;
-        p.set_config(cfg);
-        assert_eq!(p.config().preset_for(CueKind::Default), "chime");
-        assert_eq!(p.config().preset_for(CueKind::On), "chime");
+    fn unknown_ids_are_rejected_by_the_parser() {
+        assert_eq!(Preset::from_id("chime"), Some(Preset::Chime));
+        assert_eq!(Preset::from_id("nope"), None);
+        // The UI falls back to the default tone when parsing fails.
+        assert_eq!(Preset::from_id("nope").unwrap_or_default(), Preset::Chime);
     }
 
     #[test]
     fn same_command_is_debounced() {
         let (mut p, seen) = player();
-        let mut cfg = CueConfig::default();
-        cfg.enabled = true;
+        let cfg = CueConfig { enabled: true, ..Default::default() };
         p.set_config(cfg);
         assert!(p.play(CueKind::Default, "cmd1"));
         assert!(!p.play(CueKind::Default, "cmd1"), "within 150 ms: suppressed");
@@ -480,9 +512,11 @@ mod tests {
     #[test]
     fn muted_commands_stay_silent() {
         let (mut p, seen) = player();
-        let mut cfg = CueConfig::default();
-        cfg.enabled = true;
-        cfg.muted = vec!["cmd9".to_string()];
+        let cfg = CueConfig {
+            enabled: true,
+            muted: vec!["cmd9".to_string()],
+            ..Default::default()
+        };
         p.set_config(cfg);
         assert!(!p.play(CueKind::Default, "cmd9"));
         assert!(p.play(CueKind::Default, "cmd1"));
@@ -492,18 +526,15 @@ mod tests {
     #[test]
     fn toggle_on_and_off_pick_their_own_preset() {
         let (mut p, seen) = player();
-        let mut cfg = CueConfig::default();
-        cfg.enabled = true;
+        let cfg = CueConfig { enabled: true, ..Default::default() };
         p.set_config(cfg);
         assert!(p.play(CueKind::On, "cmd2"));
         // The 120 ms global gap is shorter than one cue, so wait it out before the next probe.
         std::thread::sleep(Duration::from_millis(170));
         assert!(p.play(CueKind::Off, "cmd2"));
         let lens: Vec<usize> = seen.lock().unwrap().clone();
-        assert_eq!(lens.len(), 2);
-        // rising (three notes) and falling (three notes) differ in length from the 135 ms chime
-        let rising = samples_for("rising").len() * 2 + 45;
-        let falling = samples_for("falling").len() * 2 + 45;
+        let rising = samples_for(Preset::Rising).len() * 2 + 45;
+        let falling = samples_for(Preset::Falling).len() * 2 + 45;
         assert_eq!(lens, vec![rising, falling]);
     }
 }

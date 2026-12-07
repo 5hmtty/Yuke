@@ -1516,13 +1516,13 @@ impl ViqApp {
                     .num_columns(4)
                     .spacing([8.0, 4.0])
                     .show(ui, |ui| {
-                        for (i, id) in crate::feedback::ALL_PRESETS.iter().enumerate() {
+                        for (i, id) in crate::feedback::Preset::ALL.into_iter().enumerate() {
                             if ui
-                                .radio_value(&mut preset, (*id).to_string(), t(super::cue_preset_key(id)))
+                                .radio_value(&mut preset, id.id().to_string(), t(super::cue_preset_key(id.id())))
                                 .changed()
                             {
                                 dirty = true;
-                                preview = Some((*id).to_string());
+                                preview = Some(id.id().to_string());
                             }
                             if i % 4 == 3 {
                                 ui.end_row();
@@ -1538,17 +1538,17 @@ impl ViqApp {
                             .selected_text(t(super::cue_preset_key(val)))
                             .width(150.0)
                             .show_ui(ui, |ui| {
-                                for id in crate::feedback::ALL_PRESETS {
+                                for id in crate::feedback::Preset::ALL {
                                     if ui
-                                        .selectable_label(val.as_str() == id, t(super::cue_preset_key(id)))
+                                        .selectable_label(val.as_str() == id.id(), t(super::cue_preset_key(id.id())))
                                         .clicked()
                                     {
                                         // Re-picking the current tone still auditions it.
-                                        if val.as_str() != id {
-                                            *val = id.to_string();
+                                        if val.as_str() != id.id() {
+                                            *val = id.id().to_string();
                                             dirty = true;
                                         }
-                                        preview = Some(id.to_string());
+                                        preview = Some(id.id().to_string());
                                     }
                                 }
                             });
@@ -1630,10 +1630,11 @@ impl ViqApp {
             self.settings.cue_off = off;
             self.settings.cue_muted = muted;
             self.persist_settings();
-            self.sync_cue();
+            self.push_cue();
         }
         if let Some(id) = preview {
-            self.cue.preview(&id);
+            self.cue
+                .preview(crate::feedback::Preset::from_id(&id).unwrap_or_default());
             self.cue_preview_at = Some(std::time::Instant::now());
         }
         self.cue_open = open;

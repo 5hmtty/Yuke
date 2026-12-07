@@ -203,12 +203,14 @@ pub fn prepare_processor_with_overrides(
     cfg: CommandConfig,
     enabled_flag: Arc<AtomicBool>,
     ov: crate::udkws_v2::EngineOverrides,
+    cue: crate::feedback::CueConfig,
 ) -> anyhow::Result<Arc<Mutex<LiveProcessor>>> {
     let proc = std::sync::Arc::new(std::sync::Mutex::new(LiveProcessor::new_with_overrides(
         cfg,
         enabled_flag,
         Some(model_dir),
         ov,
+        cue,
     )));
     {
         let p = proc.lock().unwrap_or_else(|e| e.into_inner());

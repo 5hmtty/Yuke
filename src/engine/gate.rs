@@ -645,6 +645,7 @@ impl LiveProcessor {
             enabled_flag,
             model_dir,
             crate::udkws_v2::EngineOverrides::default(),
+            crate::feedback::CueConfig::default(),
         )
     }
 
@@ -654,6 +655,7 @@ impl LiveProcessor {
         enabled_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
         model_dir: Option<&str>,
         ov: crate::udkws_v2::EngineOverrides,
+        cue: crate::feedback::CueConfig,
     ) -> Self {
         let gate = cfg.gate.clone();
         let plans = crate::engine::plan::build(&cfg);
@@ -714,7 +716,12 @@ impl LiveProcessor {
             clock: BlockClock::new(chunk_frames, hop_frames),
             meter: InputMeter::new(gate.speech_energy_threshold),
             emit_keys: true,
-            cue: crate::feedback::CuePlayer::default(),
+            cue: {
+                // Start with the saved cue settings so the very first trigger can already speak.
+                let mut player = crate::feedback::CuePlayer::default();
+                player.set_config(cue);
+                player
+            },
             enabled: enabled_flag,
             key_events: Vec::new(),
             veto: VetoGate::from_env(),

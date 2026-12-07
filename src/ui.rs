@@ -203,15 +203,16 @@ fn cue_toggle(raw: &serde_json::Value, key: &str) -> Option<String> {
 
 /// Localized label key for a cue tone id (unknown ids read as the default tone).
 pub(super) fn cue_preset_key(id: &str) -> &'static str {
-    match id {
-        "ding" => k::UI_CUE_DING,
-        "blip" => k::UI_CUE_BLIP,
-        "toot" => k::UI_CUE_TOOT,
-        "lowpulse" => k::UI_CUE_LOWPULSE,
-        "double" => k::UI_CUE_DOUBLE,
-        "rising" => k::UI_CUE_RISING,
-        "falling" => k::UI_CUE_FALLING,
-        _ => k::UI_CUE_CHIME,
+    use crate::feedback::Preset;
+    match Preset::from_id(id).unwrap_or_default() {
+        Preset::Chime => k::UI_CUE_CHIME,
+        Preset::Ding => k::UI_CUE_DING,
+        Preset::Blip => k::UI_CUE_BLIP,
+        Preset::Toot => k::UI_CUE_TOOT,
+        Preset::LowPulse => k::UI_CUE_LOWPULSE,
+        Preset::Double => k::UI_CUE_DOUBLE,
+        Preset::Rising => k::UI_CUE_RISING,
+        Preset::Falling => k::UI_CUE_FALLING,
     }
 }
 
@@ -1188,6 +1189,9 @@ impl ViqApp {
             single_wait: Some(self.settings.single_wait),
             early_emit: Some(self.settings.early_emit),
         };
+        // Snapshot before the thread starts: the new processor starts with the saved cue settings,
+        // so a trigger that lands before the first settings push still speaks.
+        let cue = self.cue_config();
         let spawned = std::thread::Builder::new()
             .name("engine-load".into())
             .spawn(move || {
@@ -1198,7 +1202,7 @@ impl ViqApp {
                         cfg
                     })
                     .and_then(|cfg| {
-                        live::prepare_processor_with_overrides(&model_dir, cfg, flag, ov)
+                        live::prepare_processor_with_overrides(&model_dir, cfg, flag, ov, cue)
                     })
                     .map(|proc| {
                         let fp = engine_input_fingerprint_of(&model_dir, &mute_cmd);
@@ -2282,22 +2286,31 @@ impl ViqApp {
         }
     }
 
-    /// Cue settings as the player expects them.
+    /// Cue settings as the player expects them. Unknown ids fall back to the default tone; a toggle
+    /// row stored as an empty string means "follow the global tone".
     fn cue_config(&self) -> crate::feedback::CueConfig {
+        use crate::feedback::Preset;
         let s = &self.settings;
+        let toggle = |raw: &str| {
+            if raw.is_empty() {
+                None
+            } else {
+                Some(Preset::from_id(raw).unwrap_or_default())
+            }
+        };
         crate::feedback::CueConfig {
             enabled: s.cue_enabled,
             volume: s.cue_volume as f32,
-            preset: s.cue_preset.clone(),
-            toggle_on: s.cue_on.clone(),
-            toggle_off: s.cue_off.clone(),
+            preset: Preset::from_id(&s.cue_preset).unwrap_or_default(),
+            toggle_on: toggle(&s.cue_on),
+            toggle_off: toggle(&s.cue_off),
             muted: s.cue_muted.clone(),
         }
     }
 
-    /// Push cue settings into the processors (preview player + the running capture, if any).
-    /// Cheap when nothing changed, so it can run every frame.
-    fn sync_cue(&mut self) {
+    /// Push cue settings into the processors. Called when the cue window changes something, not per
+    /// frame: the running capture already got its copy at construction.
+    fn push_cue(&mut self) {
         let cfg = self.cue_config();
         if self.cue.config() != &cfg {
             self.cue.set_config(cfg.clone());
@@ -2680,7 +2693,6 @@ impl eframe::App for ViqApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.window_frame_housekeeping(ctx);
         self.poll_hud();
-        self.sync_cue();
         if crate::single_instance::poll_show_request() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)); // Restore a minimised window first
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
