@@ -1945,9 +1945,10 @@ impl ViqApp {
                 self.rec_start_len = mic.len();
                 self.rec_start_at = Some(std::time::Instant::now());
                 self.rec_mic = Some(mic);
-                self.status = crate::tfmt!(k::MSG_RECORDING_IN_PROGRESS, cmd);
+                self.status = t(k::MSG_RECORDING_IN_PROGRESS);
                 self.log(&crate::tfmt!(
-                    "recording an extra take for {cmd} (capture running: {})",
+                    "recording an extra take for {} (capture running: {})",
+                    cmd,
                     self.ctx.is_some()
                 ));
             }

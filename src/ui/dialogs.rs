@@ -465,10 +465,7 @@ impl ViqApp {
                 hints.push((
                     crate::lang::tf(
                         k::MSG_RECORDING_ELAPSED,
-                        &[
-                            ("{elapsed}", &format!("{elapsed:.1}")),
-                            ("{phrase}", &phrase),
-                        ],
+                        &[("{elapsed}", &format!("{elapsed:.1}"))],
                     ),
                     true,
                 ));

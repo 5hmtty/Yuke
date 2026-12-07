@@ -313,7 +313,7 @@ impl ViqApp {
                     )
                 });
             }
-            let (vol, speaking, count, rejected, silent_frames) =
+            let (vol, speaking, count, rejected, _silent_frames) =
                 snap.unwrap_or((0.0, false, 0, 0, 0i64));
             let enabled_n = self
                 .cfg
@@ -342,9 +342,6 @@ impl ViqApp {
                 } else {
                     t(k::UI_LBL_MUTED)
                 });
-                if self.ctx.is_some() && silent_frames > 600 {
-                    ui.colored_label(egui::Color32::from_rgb(230, 90, 90), t(k::MSG_WARN_NO_MIC));
-                }
                 ui.separator();
                 ui.label(crate::lang::tf(
                     k::UI_LBL_SUMMARY,

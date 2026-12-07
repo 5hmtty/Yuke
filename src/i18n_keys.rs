@@ -230,9 +230,9 @@ pub mod k {
     pub const MSG_RECOGNITION_STOPPED: &str = "msg_recognition_stopped";
     /// Recognition stopped (recording saved)
     pub const MSG_RECOGNITION_STOPPED_SAVED: &str = "msg_recognition_stopped_saved";
-    /// ● Recording… {elapsed}s — say "{phrase}"
+    /// ● Recording… {elapsed}s
     pub const MSG_RECORDING_ELAPSED: &str = "msg_recording_elapsed";
-    /// Recording "{cmd}"… (say the word once)
+    /// Recording… (say the word once)
     pub const MSG_RECORDING_IN_PROGRESS: &str = "msg_recording_in_progress";
     /// Re-entry policy set to {mode}
     pub const MSG_REENTRY_SET: &str = "msg_reentry_set";
@@ -300,8 +300,6 @@ pub mod k {
     pub const MSG_WARN_FONT_MISSING: &str = "msg_warn_font_missing";
     /// ⚠ No command enabled yet — recognition will produce no output. Add a command on the Commands tab and build its voice template.
     pub const MSG_WARN_NO_ENABLED: &str = "msg_warn_no_enabled";
-    /// ⚠ No microphone input detected — check system microphone permission / device selection
-    pub const MSG_WARN_NO_MIC: &str = "msg_warn_no_mic";
     /// Warning: 0 commands enabled — recognition started (idle)
     pub const MSG_WARN_ZERO_ENABLED: &str = "msg_warn_zero_enabled";
     /// Yuke
