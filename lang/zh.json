@@ -338,7 +338,7 @@
  "ui_ttl_rename_group": "重命名分组",
  "ui_ttl_startup_failed": "启动失败",
  "ui_ttl_text_edit": "文本编辑 — {phrase}",
- "ui_btn_manage": "管理…",
+ "ui_btn_manage": "管理提示音",
  "ui_chk_cue_enabled": "触发时播放提示音",
  "ui_cue_blip": "嘀",
  "ui_cue_chime": "铃",
@@ -355,6 +355,5 @@
  "ui_lbl_feedback": "提示音",
  "ui_btn_cue_manage": "管理触发命令",
  "ui_lbl_cue_tap": "点击类命令",
- "msg_log_macro_actions": "{n} 个动作",
- "ui_opt_on": "开"
+ "msg_log_macro_actions": "{n} 个动作"
 }

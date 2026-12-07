@@ -338,7 +338,7 @@
  "ui_ttl_rename_group": "Rename group",
  "ui_ttl_startup_failed": "Startup failed",
  "ui_ttl_text_edit": "Text edit — {phrase}",
- "ui_btn_manage": "Manage…",
+ "ui_btn_manage": "Manage cue tones",
  "ui_chk_cue_enabled": "Play a cue on every trigger",
  "ui_cue_blip": "Blip",
  "ui_cue_chime": "Chime",
@@ -355,6 +355,5 @@
  "ui_lbl_feedback": "Cue tone",
  "ui_btn_cue_manage": "Manage trigger commands",
  "ui_lbl_cue_tap": "Command tones",
- "msg_log_macro_actions": "{n} actions",
- "ui_opt_on": "On"
+ "msg_log_macro_actions": "{n} actions"
 }

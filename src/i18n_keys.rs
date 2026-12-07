@@ -348,7 +348,7 @@ pub mod k {
     pub const UI_BTN_GOT_IT: &str = "ui_btn_got_it";
     /// Macro ⤢
     pub const UI_BTN_MACRO_EDIT: &str = "ui_btn_macro_edit";
-    /// Manage…
+    /// Manage cue tones
     pub const UI_BTN_MANAGE: &str = "ui_btn_manage";
     /// ↓
     pub const UI_BTN_MOVE_DOWN: &str = "ui_btn_move_down";
@@ -648,8 +648,6 @@ pub mod k {
     pub const UI_OPT_NOT_SET: &str = "ui_opt_not_set";
     /// Off
     pub const UI_OPT_OFF: &str = "ui_opt_off";
-    /// On
-    pub const UI_OPT_ON: &str = "ui_opt_on";
     /// Press toggle
     pub const UI_OPT_PRESS_TOGGLE: &str = "ui_opt_press_toggle";
     /// Concurrent

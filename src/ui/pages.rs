@@ -1206,11 +1206,6 @@ impl ViqApp {
                             if ui.button(t(k::UI_BTN_MANAGE)).clicked() {
                                 self.cue_open = true;
                             }
-                            ui.weak(if self.settings.cue_enabled {
-                                t(k::UI_OPT_ON)
-                            } else {
-                                t(k::UI_OPT_OFF)
-                            });
                         });
                         ui.end_row();
 
