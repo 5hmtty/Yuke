@@ -54,20 +54,9 @@ pub(super) fn count_badge(ui: &mut egui::Ui, n: usize) {
         });
 }
 
-/// Value column of the settings grid: 160 pt wide, contents hugging its right edge so checkboxes
-/// and buttons line up with the combo boxes, sliders and text fields beside them.
-fn ctl<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ui.allocate_ui_with_layout(
-        egui::vec2(160.0, ui.spacing().interact_size.y),
-        egui::Layout::right_to_left(egui::Align::Center),
-        add,
-    )
-    .inner
-}
-
 fn settings_grid(id: &str, ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
     egui::Grid::new(id)
-        .num_columns(3)
+        .num_columns(2)
         .min_col_width(128.0)
         .spacing([12.0, 6.0])
         .show(ui, body);
@@ -909,10 +898,10 @@ impl ViqApp {
                                         );
                                     }
                                 });
+                            if ui.button(t(k::UI_BTN_REFRESH_DEVICES)).clicked() {
+                                self.devices = live::list_input_devices();
+                            }
                         });
-                        if ui.button(t(k::UI_BTN_REFRESH_DEVICES)).clicked() {
-                            self.devices = live::list_input_devices();
-                        }
                         ui.end_row();
                         if self.selected_device != self.settings.device {
                             self.settings.device = self.selected_device.clone();
@@ -1007,6 +996,7 @@ impl ViqApp {
                                     false,
                                     egui::TextEdit::singleline(&mut shown).desired_width(160.0),
                                 );
+                                ui.weak(t(k::UI_HINT_GATE_AUTO_CURRENT));
                             } else {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.act_gate_buf)
@@ -1043,12 +1033,9 @@ impl ViqApp {
                                 }
                             }
                         });
-                        if self.settings.act_gate_auto {
-                            ui.weak(t(k::UI_HINT_GATE_AUTO_CURRENT));
-                        }
                         ui.end_row();
                         ui.label(t(k::UI_CHK_AUTO_GATE));
-                        ctl(ui, |ui| {
+                        ui.horizontal(|ui| {
                             let mut auto = self.settings.act_gate_auto;
                             if ui.checkbox(&mut auto, "").changed() {
                                 self.settings.act_gate_auto = auto;
@@ -1074,7 +1061,7 @@ impl ViqApp {
                         ui.end_row();
                         ui.label(t(k::UI_CHK_NOISE_MODEL))
                             .on_hover_text(t(k::UI_HINT_NOISE_MODEL));
-                        ctl(ui, |ui| {
+                        ui.horizontal(|ui| {
                             let mut n = self.settings.noise_model;
                             if ui.checkbox(&mut n, "").changed() {
                                 self.confirm = Some(Confirm::NoiseModel { enable: n });
@@ -1085,7 +1072,7 @@ impl ViqApp {
                         // starting at the same point can claim it.
                         ui.label(t(k::UI_CHK_SINGLE_WAIT))
                             .on_hover_text(t(k::UI_HINT_SINGLE_WAIT));
-                        ctl(ui, |ui| {
+                        ui.horizontal(|ui| {
                             let mut b = self.settings.single_wait;
                             if ui.checkbox(&mut b, "").changed() {
                                 self.settings.single_wait = b;
@@ -1130,7 +1117,7 @@ impl ViqApp {
                         ui.end_row();
 
                         ui.label(t(k::UI_BTN_CHECK_UPDATE));
-                        ctl(ui, |ui| {
+                        ui.horizontal(|ui| {
                             let mut on = self.settings.update_check_enabled;
                             if ui.checkbox(&mut on, "").changed() {
                                 self.settings.update_check_enabled = on;
@@ -1141,7 +1128,7 @@ impl ViqApp {
 
                         // -- Key HUD (semi-transparent key-state overlay) --
                         ui.label(t(k::UI_LBL_HUD));
-                        ctl(ui, |ui| {
+                        ui.horizontal(|ui| {
                             let mut on = self.settings.hud_enabled;
                             if ui.checkbox(&mut on, "").changed() {
                                 self.settings.hud_enabled = on;
@@ -1157,7 +1144,6 @@ impl ViqApp {
                         if let HudSlot::Failed(e) = &self.hud {
                             if self.settings.hud_enabled {
                                 ui.label("");
-                                ui.label("");
                                 ui.label(
                                     egui::RichText::new(t(k::UI_HINT_HUD_FAILED))
                                         .color(egui::Color32::from_rgb(198, 96, 96)),
@@ -1168,7 +1154,7 @@ impl ViqApp {
                         }
 
                         ui.label(t(k::UI_LBL_HUD_EDIT));
-                        ctl(ui, |ui| {
+                        ui.horizontal(|ui| {
                             let mut edit = self.settings.hud_edit;
                             let resp = ui.add_enabled(
                                 self.settings.hud_enabled,
@@ -1183,8 +1169,8 @@ impl ViqApp {
                                 self.persist_settings();
                                 self.status = t(k::MSG_SAVED_LIVE);
                             }
+                            ui.weak(t(k::UI_HINT_HUD_EDIT));
                         });
-                        ui.weak(t(k::UI_HINT_HUD_EDIT));
                         ui.end_row();
 
                         ui.label(t(k::UI_LBL_HUD_OPACITY));
@@ -1203,28 +1189,28 @@ impl ViqApp {
                             if resp.drag_stopped() || resp.clicked() {
                                 self.persist_settings();
                             }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.0}%",
+                                    self.settings.hud_opacity * 100.0
+                                ))
+                                .size(12.0)
+                                .color(ui.visuals().weak_text_color()),
+                            );
                         });
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{:.0}%",
-                                self.settings.hud_opacity * 100.0
-                            ))
-                            .size(12.0)
-                            .color(ui.visuals().weak_text_color()),
-                        );
                         ui.end_row();
 
                         // -- Trigger cue tone (sound feedback; the HUD is invisible in VR) --
                         ui.label(t(k::UI_LBL_FEEDBACK));
-                        ctl(ui, |ui| {
+                        ui.horizontal(|ui| {
                             if ui.button(t(k::UI_BTN_MANAGE)).clicked() {
                                 self.cue_open = true;
                             }
-                        });
-                        ui.weak(if self.settings.cue_enabled {
-                            t(k::UI_OPT_ON)
-                        } else {
-                            t(k::UI_OPT_OFF)
+                            ui.weak(if self.settings.cue_enabled {
+                                t(k::UI_OPT_ON)
+                            } else {
+                                t(k::UI_OPT_OFF)
+                            });
                         });
                         ui.end_row();
 
@@ -1308,15 +1294,15 @@ impl ViqApp {
                                         );
                                     }
                                 });
+                            if ui.button(t(k::UI_BTN_REFRESH_WINDOWS)).clicked() {
+                                self.window_list = crate::keys::list_window_titles();
+                            }
                             if self.settings.target_window != self.last_target_window {
                                 crate::keys::set_target_window(&self.settings.target_window);
                                 self.last_target_window = self.settings.target_window.clone();
                                 self.persist_settings();
                             }
                         });
-                        if ui.button(t(k::UI_BTN_REFRESH_WINDOWS)).clicked() {
-                            self.window_list = crate::keys::list_window_titles();
-                        }
                         ui.end_row();
                         // The pause hotkey and the voice toggle both live on the home page ("key toggle" and
                         // "voice toggle"); the forced-modifier requirement is gone (single keys are allowed). Not repeated here.
@@ -1392,19 +1378,19 @@ impl ViqApp {
                                 self.status = t(k::MSG_SAVED_RESTART_REBUILD);
                             }
                             resp.on_hover_text(t(k::UI_HINT_RESPONSIVENESS));
+                            // Value sits where the old "slow" label was; the track keeps its place.
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.0} ms",
+                                    self.settings.ident_fwd_sec * 1000.0
+                                ))
+                                .size(12.0)
+                                .color(ui.visuals().weak_text_color()),
+                            );
                         });
-                        // Value sits where the old "slow" label was; the track keeps its place.
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{:.0} ms",
-                                self.settings.ident_fwd_sec * 1000.0
-                            ))
-                            .size(12.0)
-                            .color(ui.visuals().weak_text_color()),
-                        );
                         ui.end_row();
                         ui.label(t(k::UI_CHK_NONVOICE_REJECT));
-                        ctl(ui, |ui| {
+                        ui.horizontal(|ui| {
                             let mut vad = self.settings.vad_gate;
                             if ui.checkbox(&mut vad, "").changed() {
                                 self.settings.vad_gate = vad;
@@ -1414,7 +1400,7 @@ impl ViqApp {
                         });
                         ui.end_row();
                         ui.label(t(k::UI_CHK_SPEAKER_VERIFY));
-                        ctl(ui, |ui| {
+                        ui.horizontal(|ui| {
                             let available = crate::sv::model_available();
                             // With the optional model missing the checkbox is
                             // disabled and shown empty, not checked-but-disabled.
@@ -1461,12 +1447,12 @@ impl ViqApp {
                                 self.persist_settings();
                                 self.status = t(k::MSG_AEC_SAVED);
                             }
+                            if let Some(crate::comm::AecVerdict::Unknown) =
+                                self.aec_probe.as_ref().map(|p| p.aec_verdict())
+                            {
+                                ui.weak(t(k::MSG_AEC_UNKNOWN));
+                            }
                         });
-                        if let Some(crate::comm::AecVerdict::Unknown) =
-                            self.aec_probe.as_ref().map(|p| p.aec_verdict())
-                        {
-                            ui.weak(t(k::MSG_AEC_UNKNOWN));
-                        }
                         ui.end_row();
                     });
 
