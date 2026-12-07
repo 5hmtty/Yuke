@@ -1036,6 +1036,7 @@ impl ViqApp {
                         ui.end_row();
                         ui.label(t(k::UI_CHK_AUTO_GATE));
                         ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
                             let mut auto = self.settings.act_gate_auto;
                             if ui.checkbox(&mut auto, "").changed() {
                                 self.settings.act_gate_auto = auto;
@@ -1062,6 +1063,7 @@ impl ViqApp {
                         ui.label(t(k::UI_CHK_NOISE_MODEL))
                             .on_hover_text(t(k::UI_HINT_NOISE_MODEL));
                         ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
                             let mut n = self.settings.noise_model;
                             if ui.checkbox(&mut n, "").changed() {
                                 self.confirm = Some(Confirm::NoiseModel { enable: n });
@@ -1073,6 +1075,7 @@ impl ViqApp {
                         ui.label(t(k::UI_CHK_SINGLE_WAIT))
                             .on_hover_text(t(k::UI_HINT_SINGLE_WAIT));
                         ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
                             let mut b = self.settings.single_wait;
                             if ui.checkbox(&mut b, "").changed() {
                                 self.settings.single_wait = b;
@@ -1118,6 +1121,7 @@ impl ViqApp {
 
                         ui.label(t(k::UI_BTN_CHECK_UPDATE));
                         ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
                             let mut on = self.settings.update_check_enabled;
                             if ui.checkbox(&mut on, "").changed() {
                                 self.settings.update_check_enabled = on;
@@ -1129,6 +1133,7 @@ impl ViqApp {
                         // -- Key HUD (semi-transparent key-state overlay) --
                         ui.label(t(k::UI_LBL_HUD));
                         ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
                             let mut on = self.settings.hud_enabled;
                             if ui.checkbox(&mut on, "").changed() {
                                 self.settings.hud_enabled = on;
@@ -1155,6 +1160,7 @@ impl ViqApp {
 
                         ui.label(t(k::UI_LBL_HUD_EDIT));
                         ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
                             let mut edit = self.settings.hud_edit;
                             let resp = ui.add_enabled(
                                 self.settings.hud_enabled,
@@ -1203,6 +1209,7 @@ impl ViqApp {
                         // -- Trigger cue tone (sound feedback; the HUD is invisible in VR) --
                         ui.label(t(k::UI_LBL_FEEDBACK));
                         ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
                             if ui.button(t(k::UI_BTN_MANAGE)).clicked() {
                                 self.cue_open = true;
                             }
@@ -1386,6 +1393,7 @@ impl ViqApp {
                         ui.end_row();
                         ui.label(t(k::UI_CHK_NONVOICE_REJECT));
                         ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
                             let mut vad = self.settings.vad_gate;
                             if ui.checkbox(&mut vad, "").changed() {
                                 self.settings.vad_gate = vad;
@@ -1396,6 +1404,7 @@ impl ViqApp {
                         ui.end_row();
                         ui.label(t(k::UI_CHK_SPEAKER_VERIFY));
                         ui.horizontal(|ui| {
+                            ui.add_space(160.0 - ui.spacing().icon_width);
                             let available = crate::sv::model_available();
                             // With the optional model missing the checkbox is
                             // disabled and shown empty, not checked-but-disabled.
