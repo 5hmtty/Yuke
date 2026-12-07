@@ -1518,7 +1518,7 @@ impl ViqApp {
                 ui.separator();
                 ui.label(egui::RichText::new(t(k::UI_LBL_CUE_TAP)).strong());
                 egui::Grid::new("cue_preset_grid")
-                    .num_columns(3)
+                    .num_columns(4)
                     .spacing([8.0, 4.0])
                     .show(ui, |ui| {
                         for (i, id) in crate::feedback::ALL_PRESETS.iter().enumerate() {
@@ -1529,7 +1529,7 @@ impl ViqApp {
                                 dirty = true;
                                 preview = Some((*id).to_string());
                             }
-                            if i % 3 == 2 {
+                            if i % 4 == 3 {
                                 ui.end_row();
                             }
                         }
