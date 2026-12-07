@@ -222,7 +222,30 @@ fn embed_icon() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/icon.ico");
+    let missed = match res.compile() {
+        Ok(()) => return,
+        Err(e) => e,
+    };
+    // Not every build machine has the Windows SDK (rc.exe). LLVM ships a command-compatible
+    // llvm-rc, so try that before giving up; `RC_PATH` is what winresource honours.
+    let Some(rc) = find_llvm_rc() else {
+        println!("cargo:warning=failed to embed the icon (the exe will use the default icon): {missed}");
+        return;
+    };
+    // SAFETY: a build script runs on a single thread and winresource reads RC_PATH synchronously
+    // inside compile(); nothing else in this process mutates the environment.
+    unsafe { std::env::set_var("RC_PATH", &rc) };
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon("assets/icon.ico");
     if let Err(e) = res.compile() {
         println!("cargo:warning=failed to embed the icon (the exe will use the default icon): {e}");
     }
+}
+
+/// First `llvm-rc.exe` on PATH (LLVM's rc.exe-compatible resource compiler).
+fn find_llvm_rc() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("llvm-rc.exe"))
+        .find(|p| p.is_file())
 }
