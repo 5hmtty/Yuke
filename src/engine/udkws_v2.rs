@@ -74,12 +74,6 @@ pub struct EngineParams {
     pub row_dtw: bool,
 }
 
-fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"))
-}
-
 /// On unless the variable is explicitly turned off. Used for lanes that are the default now but
 /// keep an escape hatch for A/B runs.
 fn env_flag_default_on(name: &str) -> bool {
